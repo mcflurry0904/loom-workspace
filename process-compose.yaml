@@ -1,0 +1,52 @@
+version: "0.5"
+shell:
+  shell_command: cmd.exe
+  shell_argument: /C
+processes:
+  virtual-backend:
+    namespace: virtual
+    entrypoint: [python, -B, scripts/service.py, virtual-backend]
+    readiness_probe: &probe
+      http_get: {host: 127.0.0.1, port: "${LOOM_VIRTUAL_PORT}", path: /health}
+      period_seconds: 1
+      timeout_seconds: 3
+      failure_threshold: 60
+    shutdown: &shutdown
+      command: echo stop > .runtime/virtual-backend.stop
+      timeout_seconds: 15
+  virtual-renderer:
+    namespace: virtual
+    entrypoint: [python, -B, scripts/service.py, virtual-renderer]
+    depends_on: &backend
+      virtual-backend: {condition: process_healthy}
+    readiness_probe:
+      <<: *probe
+      http_get: {host: 127.0.0.1, port: "${LOOM_RENDERER_PORT}", path: /health}
+    shutdown:
+      <<: *shutdown
+      command: echo stop > .runtime/virtual-renderer.stop
+      timeout_seconds: 6
+  loom-gateway:
+    namespace: core
+    entrypoint: [python, -B, scripts/service.py, loom-gateway]
+    depends_on: *backend
+    readiness_probe:
+      <<: *probe
+      http_get: {host: 127.0.0.1, port: "${LOOM_GATEWAY_PORT}", path: /health}
+    shutdown:
+      <<: *shutdown
+      command: echo stop > .runtime/loom-gateway.stop
+      timeout_seconds: 6
+  weaver:
+    namespace: app
+    entrypoint: [python, -B, scripts/service.py, weaver]
+    depends_on:
+      loom-gateway: {condition: process_healthy}
+      virtual-renderer: {condition: process_healthy}
+    readiness_probe:
+      <<: *probe
+      http_get: {host: 127.0.0.1, port: "${WEAVER_API_PORT}", path: /health}
+    shutdown:
+      <<: *shutdown
+      command: echo stop > .runtime/weaver.stop
+      timeout_seconds: 6

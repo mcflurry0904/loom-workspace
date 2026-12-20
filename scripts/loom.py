@@ -1,0 +1,310 @@
+import json
+import msvcrt
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import time
+
+import psutil
+
+from config import (CHROME, CONDA, EXE, KEYS, PC, REPOS, SIM, has_serve,
+                    render, settings)
+from service import HOST, ROOT, RUN, frames, isolate, request
+
+STATE = RUN / "session.json"
+
+
+def say(message, color=32):
+    print(f"\033[{color}m{message}\033[0m", flush=True)
+
+
+def listeners(env, keys=None):
+    ports = {int(v) for k, v in env.items() if k.endswith("_PORT") and v.isdecimal() and
+             (keys is None or k[:-5] in keys)}
+    return {(c.laddr.port, c.pid) for c in psutil.net_connections("tcp")
+            if c.status == "LISTEN" and c.laddr.port in ports}
+
+
+def report(busy):
+    for port, pid in sorted(busy):
+        try:
+            name = psutil.Process(pid).name()
+        except psutil.Error:
+            name = "unknown"
+        say(f"{port}  {name}  PID {pid}", 33)
+
+
+def doctor(env):
+    version = sp.check_output([PC, "version"], stderr=sp.STDOUT).decode(errors="replace")
+    say(next(line for line in version.splitlines() if "Version:" in line))
+    paths = [REPOS / n for n in ("loom-motion", "loom-gateway", "loom-eval", "weaver", "virtual-loom-3d")]
+    paths.extend([sys.executable, CHROME, SIM / "frontend/dist/index.html", *EXE.values(),
+                  CONDA / "python.exe", REPOS / "loom-eval/.venv/Scripts/loom-eval.exe"])
+    paths.extend(p.with_name("python.exe") for p in paths.copy() if isinstance(p, Path) and ".venv" in p.parts)
+    missing = False
+    for path in paths:
+        ok = Path(path).exists()
+        say(f"{'OK' if ok else '缺失'}  {path}", 32 if ok else 31)
+        missing |= not ok
+    if not missing:
+        for path in paths:
+            if Path(path).name == "python.exe":
+                sp.run([path, "-B", "--version"], check=True, capture_output=True, timeout=10)
+        say("Weaver serve OK" if has_serve() else "未找到 serve，使用 infra", 36)
+    busy = listeners(env)
+    report(busy)
+    if busy or missing:
+        raise RuntimeError("请先解决以上缺失或端口冲突")
+    say("空闲  " + " ".join(v for k, v in env.items() if k.endswith("_PORT")))
+
+
+def identity(proc):
+    return [proc.pid, proc.create_time()]
+
+
+def matched(record, marker):
+    try:
+        proc = psutil.Process(record[0])
+        if identity(proc) == record and marker in proc.cmdline():
+            return proc
+    except psutil.Error:
+        pass
+
+
+def current():
+    if STATE.exists():
+        state = json.loads(STATE.read_text("utf8"))
+        if matched(state["pc"], str(RUN / "stack.yaml")) or matched(state["owner"], str(Path(__file__).resolve())):
+            return state
+
+
+def processes(env):
+    data = request(env["LOOM_COMPOSE_URL"] + "/processes")
+    return {row["name"]: row for row in data["data"]}
+
+
+def health(name, env):
+    url = env[KEYS[name] + "_URL"]
+    info = request(url + "/health")
+    if name == "virtual-renderer":
+        cameras = request(env["LOOM_GATEWAY_URL"] + "/api/v1/racks/rack_01/cameras")["cameras"]
+        ids = frames(cameras, env["LOOM_VIRTUAL_URL"])
+        return "JPEG " + ", ".join(f"{c['cam_id']}#{i}" for c, i in zip(cameras, ids))
+    if name == "virtual-backend" and info["grbl_port"] != int(env["LOOM_GRBL_PORT"]):
+        raise ValueError("GRBL port mismatch")
+    if not (info.get("healthy") if name == "weaver" else info.get("status") == "ok"):
+        raise ValueError(str(info))
+    return "OK"
+
+
+def check(state, display=False):
+    env = state["env"]
+    rows = processes(env)
+    ok = True
+    if display:
+        say(f"{'SERVICE':19} {'PORT':6} {'URL':26} {'PID':7} {'PROBE':10} HTTP", 36)
+    for name in state["names"]:
+        row = rows.get(name, {})
+        running = row.get("is_running")
+        ready = running and row.get("is_ready") == "Ready"
+        ok &= bool(ready)
+        if display or ready:
+            try:
+                result = health(name, env)
+            except Exception as exc:
+                result = str(exc)
+                ok = False
+                ready = False
+            if display:
+                key = KEYS[name]
+                say(f"{name:19} {env[key+'_PORT']:6} {env[key+'_URL']:26} "
+                    f"{str(row.get('pid') if running else 'DOWN'):7} {row.get('is_ready','-'):10} {result}",
+                    32 if ready else 31)
+    return ok
+
+
+def show_web(state):
+    if "weaver" not in state["names"]:
+        return
+    port = int(state["env"]["WEAVER_API_PORT"])
+    url = f"http://{HOST}:{port}/"
+    say(f"Weaver 控制台  {url}", 36)
+    if "--web" in sys.argv:
+        try:
+            os.startfile(url)
+        except OSError:
+            say("浏览器打开失败，请手动访问上面的网址", 33)
+
+
+def keys(names):
+    return [KEYS[n] for n in names] + ["LOOM_COMPOSE"] + (["LOOM_GRBL"] if "virtual-backend" in names else [])
+
+
+def stop(state):
+    env = state["env"]
+    pc = matched(state["pc"], str(RUN / "stack.yaml"))
+    owner = matched(state["owner"], str(Path(__file__).resolve()))
+    if pc:
+        if (int(env["LOOM_COMPOSE_PORT"]), pc.pid) in listeners(env):
+            try:
+                request(env["LOOM_COMPOSE_URL"] + "/project/stop", "POST")
+            except Exception:
+                pass
+        try:
+            pc.wait(38)
+        except psutil.TimeoutExpired:
+            if pc.is_running():
+                pc.kill()
+    if owner and owner.pid != os.getpid():
+        try:
+            owner.wait(5)
+        except psutil.TimeoutExpired:
+            owner.kill()
+    deadline = time.monotonic() + 6
+    while busy := listeners(env, keys(state["names"])):
+        if time.monotonic() > deadline:
+            report(busy)
+            raise RuntimeError("仍有监听端口，已保留，请检查 clean-ports")
+        time.sleep(.15)
+    say("已停止，编排端口均已释放")
+
+
+def clean(env):
+    if current():
+        raise RuntimeError("编排仍在运行，请先 down")
+    for port, pid in listeners(env):
+        try:
+            proc = psutil.Process(pid)
+            args = proc.cmdline()
+            for name, exe in EXE.items():
+                allowed = {int(env[KEYS[name] + "_PORT"])}
+                if name == "virtual-backend":
+                    allowed.add(int(env["LOOM_GRBL_PORT"]))
+                config = str(RUN / (name + ".yaml"))
+                if (port in allowed and str(exe) in args and args[-3:] == ["serve", "--config", config]
+                        and proc.name().lower() in (exe.name.lower(), "python.exe")):
+                    say(f"清理 {name} PID {pid}", 33)
+                    proc.kill()
+                    proc.wait(5)
+                    break
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    busy = listeners(env)
+    report(busy)
+    if busy:
+        raise RuntimeError("未确认归属的进程已保留")
+    say("未发现残留监听")
+
+
+def supervise(background):
+    isolate()
+    env, names = json.loads((RUN / "launch.json").read_text("utf8"))
+    os.environ.update(env)
+    args = [PC, "up", "-f", str(RUN / "stack.yaml"), "--disable-dotenv",
+            "--address", HOST, "-p", env["LOOM_COMPOSE_PORT"], "--ordered-shutdown"]
+    if background:
+        args.append("-t=false")
+    child = sp.Popen(args)
+    state = dict(env=env, names=names, pc=identity(psutil.Process(child.pid)),
+                 owner=identity(psutil.Process()))
+    temp = STATE.with_suffix(".tmp")
+    temp.write_text(json.dumps(state), "utf8")
+    temp.replace(STATE)
+    try:
+        sys.exit(child.wait())
+    except KeyboardInterrupt:
+        stop(state)
+
+
+def up(env):
+    lock = (RUN / "lock").open("a+b")
+    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    if current():
+        raise RuntimeError("已启动，请查看 status 或执行 down")
+    serve = has_serve()
+    mode = next((x for x in sys.argv if x in ("infra", "core", "dev")), "dev" if serve else "infra")
+    if not serve:
+        say("当前 CLI 无 weaver serve，跳过 Weaver", 33)
+        if mode == "dev":
+            mode = "infra"
+    if "--ui" in sys.argv:
+        env["LOOM_RENDERER_MODE"] = "headed"
+    if mode == "core" and not env.get("LOOM_SERIAL_DEVICE"):
+        raise ValueError("真机模式请在 .env 填写 LOOM_SERIAL_DEVICE，例如 COM3")
+    if "--web" in sys.argv and mode == "infra":
+        raise ValueError("infra 模式不启动 Weaver，请使用 dev 模式打开控制台")
+    names = render(env, mode, serve)
+    busy = listeners(env, keys(names))
+    if busy:
+        report(busy)
+        raise RuntimeError("端口冲突，请调整 .env 或检查 clean-ports")
+    say(f"{mode}  {' + '.join(names)}", 36)
+    (RUN / "launch.json").write_text(json.dumps([env, names]), "utf8")
+    if "--detached" not in sys.argv:
+        supervise(False)
+    startup = sp.STARTUPINFO()
+    startup.dwFlags |= sp.STARTF_USESHOWWINDOW
+    startup.wShowWindow = sp.SW_HIDE
+    with (RUN / "stack.log").open("wb") as log:
+        supervisor = sp.Popen([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "_host"],
+                              creationflags=sp.CREATE_NEW_CONSOLE, startupinfo=startup,
+                              stdin=sp.DEVNULL, stdout=log, stderr=log)
+    deadline = time.monotonic() + 100
+    reason = "等待探针"
+    try:
+        while supervisor.poll() is None and time.monotonic() < deadline:
+            state = current()
+            try:
+                if state and check(state) and check(state, True):
+                    show_web(state)
+                    return
+            except Exception as exc:
+                reason = str(exc)
+            time.sleep(.4)
+        raise RuntimeError(f"启动失败 ({reason})，请查看 .runtime/stack.log 和 pc.log")
+    except BaseException:
+        state = current()
+        if state and state["owner"][0] == supervisor.pid:
+            stop(state)
+        elif supervisor.poll() is None:
+            supervisor.kill()
+        raise
+
+
+def main(action):
+    RUN.mkdir(exist_ok=True)
+    os.environ.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
+                      RUNEWIDTH_EASTASIAN="0",
+                      PROC_COMP_CONFIG=str(RUN), PC_LOG_FILE=str(RUN / "pc.log"), TMP=str(RUN), TEMP=str(RUN),
+                      NO_PROXY="127.0.0.1,localhost")
+    if action == "_host":
+        supervise(True)
+    elif action == "doctor":
+        doctor(settings())
+    elif action == "up":
+        up(settings())
+    elif action == "clean-ports":
+        clean(settings())
+    elif state := current():
+        if action == "down":
+            stop(state)
+        else:
+            ok = check(state, True)
+            show_web(state)
+            if not ok:
+                raise RuntimeError("部分服务未就绪")
+    else:
+        say("编排未运行", 33)
+        busy = listeners(settings())
+        report(busy)
+        if action == "status" or busy:
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1])
+    except Exception as exc:
+        say(f"错误  {exc}", 31)
+        sys.exit(1)
