@@ -2,21 +2,24 @@
 import ctypes as ct
 import json
 import os
-from pathlib import Path
 import re
 import signal
 import subprocess as sp
 import sys
 import threading
 import time
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.request import build_opener, ProxyHandler, Request
+from pathlib import Path
+from typing import ClassVar
+from urllib.request import ProxyHandler, Request, build_opener
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / ".runtime"
 HOST = "127.0.0.1"
+PROBE_ERRORS = (HTTPException, OSError, ValueError, KeyError, TypeError, AttributeError)
 http = build_opener(ProxyHandler({}))
 # process-compose (<= v1.124) only strips "\n" from log lines on Windows. A kept "\r"
 # reaches the console as a real carriage return and desyncs the TUI cursor
@@ -56,8 +59,8 @@ def isolate():
         raise ct.WinError(ct.get_last_error())
 
 
-def request(url, method="GET"):
-    with http.open(Request(url, method=method), timeout=3) as response:
+def request(url, method="GET", *, timeout=3):
+    with http.open(Request(url, method=method), timeout=timeout) as response:
         return json.load(response)
 
 
@@ -98,7 +101,7 @@ def frames(cameras, base):
 
 
 class CameraProbe(BaseHTTPRequestHandler):
-    recent = {}
+    recent: ClassVar[dict[int, tuple[str, float]]] = {}
 
     def log_message(self, *args):
         pass
@@ -115,7 +118,7 @@ class CameraProbe(BaseHTTPRequestHandler):
                     raise ValueError("stale camera")
             self.send_response(200)
             data = {"frames": ids}
-        except Exception as exc:
+        except PROBE_ERRORS as exc:
             self.send_response(503)
             data = {"error": str(exc)}
         self.end_headers()

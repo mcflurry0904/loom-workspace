@@ -50,3 +50,15 @@ processes:
       <<: *shutdown
       command: echo stop > .runtime/weaver.stop
       timeout_seconds: 6
+  loom-arena:
+    namespace: app
+    entrypoint: [python, -B, scripts/service.py, loom-arena]
+    depends_on:
+      loom-gateway: {condition: process_healthy}
+    readiness_probe:
+      <<: *probe
+      http_get: {host: 127.0.0.1, port: "${LOOM_ARENA_PORT}", path: /health}
+    shutdown:
+      <<: *shutdown
+      command: echo stop > .runtime/loom-arena.stop
+      timeout_seconds: 6

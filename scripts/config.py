@@ -1,18 +1,19 @@
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess as sp
 import sys
+from pathlib import Path
 
 import yaml
-from service import ROOT, RUN, HOST
+from service import HOST, ROOT, RUN
 
 REPOS = ROOT.parent
 SIM = REPOS / "virtual-loom-3d"
 GW = REPOS / "loom-gateway"
 WEAVER = REPOS / "weaver"
+ARENA = REPOS / "loom-arena"
 CONDA = Path.home() / "miniconda3/envs/loom-motion"
 CHROME = Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"
 PC = shutil.which("process-compose.exe") or str(Path.home() / ".local/bin/process-compose.exe")
@@ -20,8 +21,15 @@ EXE = {
     "virtual-backend": SIM / "backend/.venv/Scripts/virtual-loom.exe",
     "loom-gateway": CONDA / "Scripts/loom-gateway.exe",
     "weaver": WEAVER / ".venv/Scripts/weaver.exe",
+    "loom-arena": ARENA / ".venv/Scripts/loom-arena.exe",
 }
-KEYS = dict(zip([*EXE, "virtual-renderer"], ["LOOM_VIRTUAL", "LOOM_GATEWAY", "WEAVER_API", "LOOM_RENDERER"]))
+KEYS = {
+    "virtual-backend": "LOOM_VIRTUAL",
+    "virtual-renderer": "LOOM_RENDERER",
+    "loom-gateway": "LOOM_GATEWAY",
+    "weaver": "WEAVER_API",
+    "loom-arena": "LOOM_ARENA",
+}
 
 
 def settings():
@@ -31,6 +39,11 @@ def settings():
         if line:
             key, value = line.split("=", 1)
             env[key.strip()] = value.strip().strip("\"'")
+    # Existing local .env files predate Arena. Keep their Weaver port intact.
+    env.setdefault("LOOM_ARENA_PORT", "8791")
+    env.setdefault("LOOM_ARENA_HOST", HOST)
+    if env["LOOM_ARENA_HOST"] not in (HOST, "0.0.0.0"):
+        raise ValueError("LOOM_ARENA_HOST = 127.0.0.1 / 0.0.0.0")
     ports = set()
     for key in [*KEYS.values(), "LOOM_GRBL", "LOOM_COMPOSE", "LOOM_EVAL", "LOOM_CAMERA"]:
         port = int(env[key + "_PORT"])
@@ -49,7 +62,7 @@ def settings():
 
 
 def has_serve():
-    result = sp.run([EXE["weaver"], "--help"], capture_output=True, timeout=20)
+    result = sp.run([EXE["weaver"], "--help"], capture_output=True, timeout=20, check=False)
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors="replace"))
     return bool(re.search(rb"\bserve\b", result.stdout))
@@ -63,6 +76,23 @@ def save(path, obj):
     path.write_text(yaml.safe_dump(obj, allow_unicode=True, sort_keys=False), "utf8")
 
 
+def arena_config(env, rack):
+    return {
+        "base_config": str(ARENA / "config/arena.yaml"),
+        "arena": {"host": env["LOOM_ARENA_HOST"], "port": int(env["LOOM_ARENA_PORT"])},
+        "gateway": {"base_url": env["LOOM_GATEWAY_URL"]},
+        "virtual_stage": {
+            "http_base_url": env["LOOM_VIRTUAL_URL"],
+            "ws_base_url": env["LOOM_VIRTUAL_URL"].replace("http://", "ws://", 1),
+        },
+        "probe": {
+            "mode": "gateway",
+            "slots": [slot["slot_id"] for slot in rack["slots"]],
+            "actions_per_slot": 24,
+        },
+    }
+
+
 def render(env, mode, serve):
     def port(key):
         return int(env[key + "_PORT"])
@@ -73,6 +103,7 @@ def render(env, mode, serve):
     core = mode == "core"
     commands = {}
     headless = env["LOOM_RENDERER_MODE"] == "headless"
+    arena = mode == "arena"
     matrix = mode == "dev" and serve
 
     def add(name, cfg):
@@ -84,7 +115,7 @@ def render(env, mode, serve):
         del services["virtual-backend"], services["virtual-renderer"]
         del services["loom-gateway"]["depends_on"], services["weaver"]["depends_on"]["virtual-renderer"]
     else:
-        rack = read(SIM / "config" / ("presets/matrix_8.yaml" if mode == "dev" else "virtual_rack.yaml"))
+        rack = read(SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena") else "virtual_rack.yaml"))
         rack["machine_config"] = str(SIM / rack["machine_config"])
         rack["server"].update(http_port=port("LOOM_VIRTUAL"), grbl_tcp_port=port("LOOM_GRBL"))
         if matrix:
@@ -94,6 +125,12 @@ def render(env, mode, serve):
                 rack["cameras"]["sentry"]["fps"] = 2
                 rack["cameras"]["hand"]["fps"] = 4
         add("virtual-backend", rack)
+        if arena:
+            # Arena consumes touch frames directly. Weaver's camera renderer is optional.
+            if headless:
+                del services["virtual-renderer"]
+            add("loom-arena", arena_config(env, rack))
+    if "virtual-renderer" in services:
         size = "480,320" if matrix else "800,600"
         flags = ["--headless=new", f"--window-size={size}"] if headless else []
         commands["virtual-renderer"] = [
@@ -116,16 +153,18 @@ def render(env, mode, serve):
             rack["virtual"].update(daemon_base_url=env["LOOM_VIRTUAL_URL"],
                                    grbl_socket_url=f"socket://{HOST}:{port('LOOM_GRBL')}")
     add("loom-gateway", gateway)
-    weaver = read(WEAVER / "config" / ("weaver.yaml" if core else "presets/virtual.yaml"))
-    weaver.update(gateway_url=env["LOOM_GATEWAY_URL"], artifacts=str(RUN / "artifacts"))
-    if matrix and headless:
-        # 等待新帧的时限与图像本身的有效期分开控制。
-        weaver.update(frame_timeout_s=25, max_age_ms=2000, poll_ms=75)
-    if serve:
+    if not arena:
+        del services["loom-arena"]
+    if serve and mode in ("dev", "core"):
+        weaver = read(WEAVER / "config" / ("weaver.yaml" if core else "presets/virtual.yaml"))
+        weaver.update(gateway_url=env["LOOM_GATEWAY_URL"], artifacts=str(RUN / "artifacts"))
+        if matrix and headless:
+            # 等待新帧的时限与图像本身的有效期分开控制。
+            weaver.update(frame_timeout_s=25, max_age_ms=2000, poll_ms=75)
         weaver["api"]["port"] = port("WEAVER_API")
         weaver["storage"]["path"] = str(RUN / ("hardware.db" if core else "weaver.db"))
         add("weaver", weaver)
-    if mode == "infra" or not serve:
+    else:
         del services["weaver"]
     for service in services.values():
         service["working_dir"] = str(ROOT)

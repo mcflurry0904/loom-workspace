@@ -1,16 +1,30 @@
 import json
 import msvcrt
 import os
-from pathlib import Path
 import subprocess as sp
 import sys
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import psutil
-
-from config import (CHROME, CONDA, EXE, KEYS, PC, REPOS, SIM, has_serve,
-                    render, settings)
-from service import HOST, ROOT, RUN, frames, isolate, request
+from config import (
+    ARENA,
+    CHROME,
+    CONDA,
+    EXE,
+    KEYS,
+    PC,
+    REPOS,
+    SIM,
+    arena_config,
+    has_serve,
+    read,
+    render,
+    save,
+    settings,
+)
+from service import HOST, PROBE_ERRORS, RUN, frames, isolate, request
 
 STATE = RUN / "session.json"
 
@@ -35,12 +49,26 @@ def report(busy):
         say(f"{port}  {name}  PID {pid}", 33)
 
 
-def doctor(env):
+def validate_arena(path):
+    sp.run([EXE["loom-arena"], "validate-config", "--config", path], check=True, timeout=30)
+
+
+def doctor(env, mode):
     version = sp.check_output([PC, "version"], stderr=sp.STDOUT).decode(errors="replace")
     say(next(line for line in version.splitlines() if "Version:" in line))
-    paths = [REPOS / n for n in ("loom-motion", "loom-gateway", "loom-eval", "weaver", "virtual-loom-3d")]
-    paths.extend([sys.executable, CHROME, SIM / "frontend/dist/index.html", *EXE.values(),
-                  CONDA / "python.exe", REPOS / "loom-eval/.venv/Scripts/loom-eval.exe"])
+    arena = mode == "arena"
+    renderer = not arena or env["LOOM_RENDERER_MODE"] == "headed" or "--ui" in sys.argv
+    names = ["virtual-backend", "loom-gateway", "loom-arena" if arena else "weaver"]
+    paths = [sys.executable, CONDA / "python.exe", REPOS / "loom-motion", REPOS / "loom-gateway",
+             SIM, *(EXE[name] for name in names)]
+    if renderer:
+        paths.extend([CHROME, SIM / "frontend/dist/index.html"])
+        names.append("virtual-renderer")
+    if arena:
+        paths.extend([ARENA / "config/arena.yaml", SIM / "config/presets/matrix_8.yaml",
+                      ARENA / "config/probes/naive_round_robin.yaml"])
+    else:
+        paths.extend([REPOS / "weaver", REPOS / "loom-eval/.venv/Scripts/loom-eval.exe"])
     paths.extend(p.with_name("python.exe") for p in paths.copy() if isinstance(p, Path) and ".venv" in p.parts)
     missing = False
     for path in paths:
@@ -51,12 +79,19 @@ def doctor(env):
         for path in paths:
             if Path(path).name == "python.exe":
                 sp.run([path, "-B", "--version"], check=True, capture_output=True, timeout=10)
-        say("Weaver serve OK" if has_serve() else "未找到 serve，使用 infra", 36)
-    busy = listeners(env)
+        if arena:
+            with TemporaryDirectory(dir=RUN) as tmp:
+                path = Path(tmp) / "loom-arena.yaml"
+                save(path, arena_config(env, read(SIM / "config/presets/matrix_8.yaml")))
+                validate_arena(path)
+        else:
+            say("Weaver serve OK" if has_serve() else "未找到 serve，使用 infra", 36)
+    checked = keys(names) if arena else [k[:-5] for k in env if k.endswith("_PORT") and k != "LOOM_ARENA_PORT"]
+    busy = listeners(env, checked)
     report(busy)
     if busy or missing:
         raise RuntimeError("请先解决以上缺失或端口冲突")
-    say("空闲  " + " ".join(v for k, v in env.items() if k.endswith("_PORT")))
+    say("空闲  " + " ".join(env[key + "_PORT"] for key in checked))
 
 
 def identity(proc):
@@ -112,24 +147,26 @@ def check(state, display=False):
         if display or ready:
             try:
                 result = health(name, env)
-            except Exception as exc:
+            except PROBE_ERRORS as exc:
                 result = str(exc)
                 ok = False
                 ready = False
             if display:
                 key = KEYS[name]
                 say(f"{name:19} {env[key+'_PORT']:6} {env[key+'_URL']:26} "
-                    f"{str(row.get('pid') if running else 'DOWN'):7} {row.get('is_ready','-'):10} {result}",
+                    f"{row.get('pid') if running else 'DOWN'!s:7} {row.get('is_ready','-'):10} {result}",
                     32 if ready else 31)
     return ok
 
 
 def show_web(state):
-    if "weaver" not in state["names"]:
+    if "loom-arena" in state["names"]:
+        title, url = "Arena 录制页", state["env"]["LOOM_ARENA_URL"] + "/cloth/"
+    elif "weaver" in state["names"]:
+        title, url = "Weaver 控制台", state["env"]["WEAVER_API_URL"] + "/"
+    else:
         return
-    port = int(state["env"]["WEAVER_API_PORT"])
-    url = f"http://{HOST}:{port}/"
-    say(f"Weaver 控制台  {url}", 36)
+    say(f"{title}  {url}", 36)
     if "--web" in sys.argv:
         try:
             os.startfile(url)
@@ -141,18 +178,29 @@ def keys(names):
     return [KEYS[n] for n in names] + ["LOOM_COMPOSE"] + (["LOOM_GRBL"] if "virtual-backend" in names else [])
 
 
+def probe(state, options):
+    if not state or "loom-arena" not in state["names"] or "weaver" in state["names"]:
+        raise RuntimeError("需要独立的 arena 模式。请先执行 .\\loom.ps1 up -Mode arena -Detached")
+    if not check(state):
+        raise RuntimeError("Arena 服务未就绪，请检查 status")
+    args = [EXE["loom-arena"], "probe", "--config", RUN / "loom-arena.yaml", *options]
+    sys.exit(sp.run(args, cwd=ARENA, check=False).returncode)
+
+
 def stop(state):
     env = state["env"]
     pc = matched(state["pc"], str(RUN / "stack.yaml"))
     owner = matched(state["owner"], str(Path(__file__).resolve()))
     if pc:
+        # /project/stop waits for ordered shutdown, which takes longer than a health check.
+        deadline = time.monotonic() + 38
         if (int(env["LOOM_COMPOSE_PORT"]), pc.pid) in listeners(env):
             try:
-                request(env["LOOM_COMPOSE_URL"] + "/project/stop", "POST")
-            except Exception:
-                pass
+                request(env["LOOM_COMPOSE_URL"] + "/project/stop", "POST", timeout=32)
+            except PROBE_ERRORS as exc:
+                say(f"停止请求失败，等待编排进程退出。{exc}", 33)
         try:
-            pc.wait(38)
+            pc.wait(max(0, deadline - time.monotonic()))
         except psutil.TimeoutExpired:
             if pc.is_running():
                 pc.kill()
@@ -206,8 +254,8 @@ def supervise(background):
     if background:
         args.append("-t=false")
     child = sp.Popen(args)
-    state = dict(env=env, names=names, pc=identity(psutil.Process(child.pid)),
-                 owner=identity(psutil.Process()))
+    state = {"env": env, "names": names, "pc": identity(psutil.Process(child.pid)),
+             "owner": identity(psutil.Process())}
     temp = STATE.with_suffix(".tmp")
     temp.write_text(json.dumps(state), "utf8")
     temp.replace(STATE)
@@ -217,24 +265,27 @@ def supervise(background):
         stop(state)
 
 
-def up(env):
+def up(env, mode):
     lock = (RUN / "lock").open("a+b")
     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
     if current():
         raise RuntimeError("已启动，请查看 status 或执行 down")
-    serve = has_serve()
-    mode = next((x for x in sys.argv if x in ("infra", "core", "dev")), "dev" if serve else "infra")
-    if not serve:
+    serve = mode in ("dev", "core") and has_serve()
+    if mode in ("dev", "core") and not serve:
         say("当前 CLI 无 weaver serve，跳过 Weaver", 33)
         if mode == "dev":
             mode = "infra"
     if "--ui" in sys.argv:
         env["LOOM_RENDERER_MODE"] = "headed"
+    if mode == "arena" and not EXE["loom-arena"].is_file():
+        raise RuntimeError("未安装 Arena，请在 loom-arena 目录执行 .\\.venv\\Scripts\\python.exe -m pip install -e .")
     if mode == "core" and not env.get("LOOM_SERIAL_DEVICE"):
         raise ValueError("真机模式请在 .env 填写 LOOM_SERIAL_DEVICE，例如 COM3")
     if "--web" in sys.argv and mode == "infra":
         raise ValueError("infra 模式不启动 Weaver，请使用 dev 模式打开控制台")
     names = render(env, mode, serve)
+    if mode == "arena":
+        validate_arena(RUN / "loom-arena.yaml")
     busy = listeners(env, keys(names))
     if busy:
         report(busy)
@@ -259,7 +310,7 @@ def up(env):
                 if state and check(state) and check(state, True):
                     show_web(state)
                     return
-            except Exception as exc:
+            except PROBE_ERRORS as exc:
                 reason = str(exc)
             time.sleep(.4)
         raise RuntimeError(f"启动失败 ({reason})，请查看 .runtime/stack.log 和 pc.log")
@@ -278,12 +329,15 @@ def main(action):
                       RUNEWIDTH_EASTASIAN="0",
                       PROC_COMP_CONFIG=str(RUN), PC_LOG_FILE=str(RUN / "pc.log"), TMP=str(RUN), TEMP=str(RUN),
                       NO_PROXY="127.0.0.1,localhost")
+    mode = next((x for x in sys.argv[2:] if x in ("infra", "core", "dev", "arena")), "dev")
     if action == "_host":
         supervise(True)
     elif action == "doctor":
-        doctor(settings())
+        doctor(settings(), mode)
     elif action == "up":
-        up(settings())
+        up(settings(), mode)
+    elif action == "probe":
+        probe(current(), sys.argv[2:])
     elif action == "clean-ports":
         clean(settings())
     elif state := current():
@@ -305,6 +359,6 @@ def main(action):
 if __name__ == "__main__":
     try:
         main(sys.argv[1])
-    except Exception as exc:
+    except (*PROBE_ERRORS, RuntimeError, psutil.Error, sp.SubprocessError) as exc:
         say(f"错误  {exc}", 31)
         sys.exit(1)
