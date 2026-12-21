@@ -24,9 +24,25 @@ from config import (
     save,
     settings,
 )
-from service import HOST, PROBE_ERRORS, RUN, frames, isolate, request
+from service import (
+    HOST,
+    LEGACY_SIMULATOR,
+    PROBE_ERRORS,
+    RUN,
+    SIMULATOR,
+    frames,
+    isolate,
+    request,
+)
 
 STATE = RUN / "session.json"
+URL_PATHS = {
+    SIMULATOR: "/",
+    "virtual-renderer": "/health",
+    "loom-gateway": "/health",
+    "weaver": "/",
+    "loom-arena": "/cloth/",
+}
 
 
 def say(message, color=32):
@@ -57,10 +73,13 @@ def doctor(env, mode):
     version = sp.check_output([PC, "version"], stderr=sp.STDOUT).decode(errors="replace")
     say(next(line for line in version.splitlines() if "Version:" in line))
     arena = mode == "arena"
-    renderer = not arena or env["LOOM_RENDERER_MODE"] == "headed" or "--ui" in sys.argv
-    names = ["virtual-backend", "loom-gateway", "loom-arena" if arena else "weaver"]
+    renderer = mode != "core" and (not arena or env["LOOM_RENDERER_MODE"] == "headed" or "--ui" in sys.argv)
+    names = ["loom-gateway", "loom-arena" if arena else "weaver"]
     paths = [sys.executable, CONDA / "python.exe", REPOS / "loom-motion", REPOS / "loom-gateway",
-             SIM, *(EXE[name] for name in names)]
+             *(EXE[name] for name in names)]
+    if mode != "core":
+        names.append(SIMULATOR)
+        paths.extend([SIM, EXE[SIMULATOR]])
     if renderer:
         paths.extend([CHROME, SIM / "frontend/dist/index.html"])
         names.append("virtual-renderer")
@@ -86,7 +105,9 @@ def doctor(env, mode):
                 validate_arena(path)
         else:
             say("Weaver serve OK" if has_serve() else "未找到 serve，使用 infra", 36)
-    checked = keys(names) if arena else [k[:-5] for k in env if k.endswith("_PORT") and k != "LOOM_ARENA_PORT"]
+    checked = keys(names) if arena or mode == "core" else [
+        k[:-5] for k in env if k.endswith("_PORT") and k != "LOOM_ARENA_PORT"
+    ]
     busy = listeners(env, checked)
     report(busy)
     if busy or missing:
@@ -107,16 +128,25 @@ def matched(record, marker):
         pass
 
 
+def service_name(name):
+    return SIMULATOR if name == LEGACY_SIMULATOR else name
+
+
 def current():
     if STATE.exists():
         state = json.loads(STATE.read_text("utf8"))
         if matched(state["pc"], str(RUN / "stack.yaml")) or matched(state["owner"], str(Path(__file__).resolve())):
+            state["names"] = [service_name(name) for name in state["names"]]
             return state
 
 
 def processes(env):
     data = request(env["LOOM_COMPOSE_URL"] + "/processes")
-    return {row["name"]: row for row in data["data"]}
+    return {service_name(row["name"]): row for row in data["data"]}
+
+
+def service_url(name, env):
+    return env[KEYS[name] + "_URL"] + URL_PATHS[name]
 
 
 def health(name, env):
@@ -126,7 +156,7 @@ def health(name, env):
         cameras = request(env["LOOM_GATEWAY_URL"] + "/api/v1/racks/rack_01/cameras")["cameras"]
         ids = frames(cameras, env["LOOM_VIRTUAL_URL"])
         return "JPEG " + ", ".join(f"{c['cam_id']}#{i}" for c, i in zip(cameras, ids))
-    if name == "virtual-backend" and info["grbl_port"] != int(env["LOOM_GRBL_PORT"]):
+    if name == SIMULATOR and info["grbl_port"] != int(env["LOOM_GRBL_PORT"]):
         raise ValueError("GRBL port mismatch")
     if not (info.get("healthy") if name == "weaver" else info.get("status") == "ok"):
         raise ValueError(str(info))
@@ -138,7 +168,7 @@ def check(state, display=False):
     rows = processes(env)
     ok = True
     if display:
-        say(f"{'SERVICE':19} {'PORT':6} {'URL':26} {'PID':7} {'PROBE':10} HTTP", 36)
+        say(f"{'SERVICE':19} {'PORT':6} {'URL':30} {'PID':7} {'PROBE':10} HTTP", 36)
     for name in state["names"]:
         row = rows.get(name, {})
         running = row.get("is_running")
@@ -153,19 +183,27 @@ def check(state, display=False):
                 ready = False
             if display:
                 key = KEYS[name]
-                say(f"{name:19} {env[key+'_PORT']:6} {env[key+'_URL']:26} "
+                url = service_url(name, env)
+                say(f"{name:19} {env[key+'_PORT']:6} {url:30} "
                     f"{row.get('pid') if running else 'DOWN'!s:7} {row.get('is_ready','-'):10} {result}",
                     32 if ready else 31)
+    if display and SIMULATOR in state["names"]:
+        if "virtual-renderer" in state["names"]:
+            label = "可见窗口" if env["LOOM_RENDERER_MODE"] == "headed" else "无头"
+            say(f"3D 页面由 {SIMULATOR} 提供，virtual-renderer 是 Chrome 渲染器（{label}）。", 36)
+        else:
+            say(f"{SIMULATOR} 提供 3D 仿真，本次未启动 Chrome 渲染器。", 36)
     return ok
 
 
 def show_web(state):
     if "loom-arena" in state["names"]:
-        title, url = "Arena 录制页", state["env"]["LOOM_ARENA_URL"] + "/cloth/"
+        title, app = "Arena 录制页", "loom-arena"
     elif "weaver" in state["names"]:
-        title, url = "Weaver 控制台", state["env"]["WEAVER_API_URL"] + "/"
+        title, app = "Weaver 控制台", "weaver"
     else:
         return
+    url = service_url(app, state["env"])
     say(f"{title}  {url}", 36)
     if "--web" in sys.argv:
         try:
@@ -175,7 +213,7 @@ def show_web(state):
 
 
 def keys(names):
-    return [KEYS[n] for n in names] + ["LOOM_COMPOSE"] + (["LOOM_GRBL"] if "virtual-backend" in names else [])
+    return [KEYS[n] for n in names] + ["LOOM_COMPOSE"] + (["LOOM_GRBL"] if SIMULATOR in names else [])
 
 
 def probe(state, options):
@@ -227,10 +265,12 @@ def clean(env):
             args = proc.cmdline()
             for name, exe in EXE.items():
                 allowed = {int(env[KEYS[name] + "_PORT"])}
-                if name == "virtual-backend":
+                configs = {str(RUN / (name + ".yaml"))}
+                if name == SIMULATOR:
                     allowed.add(int(env["LOOM_GRBL_PORT"]))
-                config = str(RUN / (name + ".yaml"))
-                if (port in allowed and str(exe) in args and args[-3:] == ["serve", "--config", config]
+                    configs.add(str(RUN / f"{LEGACY_SIMULATOR}.yaml"))
+                if (port in allowed and str(exe) in args and args[-3:-1] == ["serve", "--config"]
+                        and args[-1] in configs
                         and proc.name().lower() in (exe.name.lower(), "python.exe")):
                     say(f"清理 {name} PID {pid}", 33)
                     proc.kill()

@@ -7,10 +7,10 @@ import sys
 from pathlib import Path
 
 import yaml
-from service import HOST, ROOT, RUN
+from service import HOST, ROOT, RUN, SIMULATOR
 
 REPOS = ROOT.parent
-SIM = REPOS / "virtual-loom-3d"
+SIM = REPOS / SIMULATOR
 GW = REPOS / "loom-gateway"
 WEAVER = REPOS / "weaver"
 ARENA = REPOS / "loom-arena"
@@ -18,13 +18,13 @@ CONDA = Path.home() / "miniconda3/envs/loom-motion"
 CHROME = Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"
 PC = shutil.which("process-compose.exe") or str(Path.home() / ".local/bin/process-compose.exe")
 EXE = {
-    "virtual-backend": SIM / "backend/.venv/Scripts/virtual-loom.exe",
+    SIMULATOR: SIM / "backend/.venv/Scripts/virtual-loom.exe",
     "loom-gateway": CONDA / "Scripts/loom-gateway.exe",
     "weaver": WEAVER / ".venv/Scripts/weaver.exe",
     "loom-arena": ARENA / ".venv/Scripts/loom-arena.exe",
 }
 KEYS = {
-    "virtual-backend": "LOOM_VIRTUAL",
+    SIMULATOR: "LOOM_VIRTUAL",
     "virtual-renderer": "LOOM_RENDERER",
     "loom-gateway": "LOOM_GATEWAY",
     "weaver": "WEAVER_API",
@@ -112,7 +112,7 @@ def render(env, mode, serve):
         commands[name] = [str(EXE[name]), "serve", "--config", str(path)]
 
     if core:
-        del services["virtual-backend"], services["virtual-renderer"]
+        del services[SIMULATOR], services["virtual-renderer"]
         del services["loom-gateway"]["depends_on"], services["weaver"]["depends_on"]["virtual-renderer"]
     else:
         rack = read(SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena") else "virtual_rack.yaml"))
@@ -124,7 +124,7 @@ def render(env, mode, serve):
             if headless:
                 rack["cameras"]["sentry"]["fps"] = 2
                 rack["cameras"]["hand"]["fps"] = 4
-        add("virtual-backend", rack)
+        add(SIMULATOR, rack)
         if arena:
             # Arena consumes touch frames directly. Weaver's camera renderer is optional.
             if headless:

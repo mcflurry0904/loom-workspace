@@ -42,6 +42,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(set(services), set(names))
         self.assertEqual(set(commands), set(names))
         for key, row in services.items():
+            self.assertEqual(row["entrypoint"][3], key)
             self.assertTrue(set(row.get("depends_on", {})).issubset(names))
             self.assertEqual(
                 row["readiness_probe"]["http_get"]["port"],
@@ -65,7 +66,7 @@ class WorkspaceTests(unittest.TestCase):
             )
         services = self.graph("arena", False)
         self.assertEqual(
-            set(services), {"virtual-backend", "loom-gateway", "loom-arena"}
+            set(services), {"virtual-loom-3d", "loom-gateway", "loom-arena"}
         )
         arena = config.read(self.run_dir / "loom-arena.yaml")
         self.assertEqual(arena["arena"], {"port": 18791, "host": "127.0.0.1"})
@@ -75,7 +76,7 @@ class WorkspaceTests(unittest.TestCase):
             arena["virtual_stage"]["http_base_url"], "http://127.0.0.1:18770"
         )
         self.assertEqual(Path(arena["base_config"]), config.ARENA / "config/arena.yaml")
-        rack = config.read(self.run_dir / "virtual-backend.yaml")
+        rack = config.read(self.run_dir / "virtual-loom-3d.yaml")
         self.assertEqual(len(rack["slots"]), 8)
         self.assertEqual(arena["probe"]["slots"], [s["slot_id"] for s in rack["slots"]])
         self.assertEqual(arena["probe"]["mode"], "gateway")
@@ -93,7 +94,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(list(services["loom-arena"]["depends_on"]), ["loom-gateway"])
 
     def test_existing_stacks(self):
-        virtual = {"virtual-backend", "virtual-renderer", "loom-gateway"}
+        virtual = {"virtual-loom-3d", "virtual-renderer", "loom-gateway"}
         dev = self.graph("dev", True)
         self.assertEqual(set(dev), virtual | {"weaver"})
         self.assertIn("--matrix", dev["virtual-renderer"]["entrypoint"])
@@ -102,6 +103,47 @@ class WorkspaceTests(unittest.TestCase):
             set(self.graph("core", True, LOOM_SERIAL_DEVICE="COM3")),
             {"loom-gateway", "weaver"},
         )
+
+    def test_3d_service_and_chrome_probe_are_distinct(self):
+        with self.env_file.open("a", encoding="utf8") as f:
+            f.write("\nLOOM_VIRTUAL_PORT=18770\nLOOM_RENDERER_PORT=18801\n")
+        services = self.graph("dev", True)
+        commands = json.loads((self.run_dir / "commands.json").read_text("utf8"))
+        simulator = "virtual-loom-3d"
+        self.assertEqual(
+            commands[simulator],
+            [str(config.REPOS / simulator / "backend/.venv/Scripts/virtual-loom.exe"),
+             "serve", "--config", str(self.run_dir / "virtual-loom-3d.yaml")],
+        )
+        for client in ("virtual-renderer", "loom-gateway"):
+            self.assertEqual(services[client]["depends_on"][simulator]["condition"], "process_healthy")
+        self.assertEqual(commands["virtual-renderer"][-1], "http://127.0.0.1:18770/")
+        env = config.settings()
+        self.assertEqual(loom.service_url(simulator, env), "http://127.0.0.1:18770/")
+        self.assertEqual(loom.service_url("virtual-renderer", env), "http://127.0.0.1:18801/health")
+        rack = config.read(self.run_dir / "loom-gateway.yaml")["racks"]["rack_01"]
+        self.assertEqual(rack["driver"], "virtual")
+        self.assertEqual(rack["virtual"]["daemon_base_url"], "http://127.0.0.1:18770")
+        self.assertIn("LOOM_GRBL", loom.keys(services))
+        self.assertNotIn("LOOM_GRBL", loom.keys(["loom-gateway", "weaver"]))
+
+    def test_existing_virtual_backend_session_keeps_health_and_grbl_checks(self):
+        env = config.settings()
+        session = self.run_dir / "session.json"
+        session.write_text(json.dumps({"names": ["virtual-backend"], "env": env, "pc": [1, 1]}), "utf8")
+        old = {"name": "virtual-backend", "is_running": True, "is_ready": "Ready"}
+        with (
+            patch.object(loom, "STATE", session),
+            patch.object(loom, "matched", return_value=True),
+            patch.object(loom, "request") as request,
+        ):
+            state = loom.current()
+            self.assertEqual(state["names"], ["virtual-loom-3d"])
+            self.assertIn("LOOM_GRBL", loom.keys(state["names"]))
+            for port, expected in ((8761, True), (9999, False)):
+                request.side_effect = [{"data": [old]}, {"status": "ok", "grbl_port": port}]
+                self.assertEqual(loom.check(state), expected)
+                request.assert_called_with(env["LOOM_VIRTUAL_URL"] + "/health")
 
     def test_web_targets_active_app(self):
         env = config.settings()

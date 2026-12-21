@@ -10,7 +10,9 @@
 .\loom.ps1 up -Web
 ```
 
-默认使用 dev 模式，在后台启动虚拟台面、Chrome 渲染器、网关和 Weaver。四个服务就绪、相机有图后自动打开 [本机控制台](http://127.0.0.1:8790/)。改过端口时用命令输出的网址。启动后自动调度，控制台只供可信本机使用。已单独运行 `weaver serve` 时先退出该进程，避免占用管理端口。
+默认使用 dev 模式，在后台启动 `virtual-loom-3d`、Chrome 渲染器、网关和 Weaver。四个服务就绪、相机有图后自动打开 [Weaver 控制台](http://127.0.0.1:8790/)。改过端口时用命令输出的网址。启动后自动调度，控制台只供可信本机使用。已单独运行 `weaver serve` 时先退出该进程，避免占用管理端口。
+
+**看 3D 用 `-UI`，打开 Weaver 或 Arena 用 `-Web`。** 看板上的 `virtual-loom-3d`（原 `virtual-backend`）是仿真服务，实际命令为 `virtual-loom.exe serve`，默认在 `8770` 提供 3D 页面。`virtual-renderer` 是加载该页面的 Chrome 进程，`8801/health` 只报告相机帧号。
 
 - 服务已运行时，用 `.\loom.ps1 status -Web` 检查状态并重新打开网页。
 - 要看 3D 窗口，可在启动时使用 `.\loom.ps1 up -UI -Web`。渲染器已运行时不要再开第二个台面页面。
@@ -25,9 +27,9 @@
 
 | 模式 | 启动的服务 | `-Web` 打开的页面 |
 | --- | --- | --- |
-| `dev`（默认） | 八槽虚拟台面、Chrome、网关、Weaver 自动调度 | [Weaver 控制台](http://127.0.0.1:8790/) |
-| `arena` | 八槽虚拟台面、网关、Arena，按需执行探针 | [Arena 录制页](http://127.0.0.1:8791/cloth/) |
-| `infra` | 默认虚拟台面、Chrome、网关 | 无 |
+| `dev`（默认） | `virtual-loom-3d` 八槽、Chrome、网关、Weaver 自动调度 | [Weaver 控制台](http://127.0.0.1:8790/) |
+| `arena` | `virtual-loom-3d` 八槽、网关、Arena，Chrome 按需启动 | [Arena 录制页](http://127.0.0.1:8791/cloth/) |
+| `infra` | `virtual-loom-3d` 双槽、Chrome、网关 | 无 |
 | `core` | 真机网关和 Weaver | Weaver 控制台 |
 
 ```powershell

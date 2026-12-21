@@ -19,6 +19,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / ".runtime"
 HOST = "127.0.0.1"
+SIMULATOR = "virtual-loom-3d"
+# A session started before the rename still uses the original command and stop files.
+LEGACY_SIMULATOR = "virtual-backend"
 PROBE_ERRORS = (HTTPException, OSError, ValueError, KeyError, TypeError, AttributeError)
 http = build_opener(ProxyHandler({}))
 # process-compose (<= v1.124) only strips "\n" from log lines on Windows. A kept "\r"
@@ -144,7 +147,8 @@ def run(name):
         stream.reconfigure(newline="\n")  # our own prints/tracebacks: LF only
     stop = RUN / (name + ".stop")
     stop.unlink(missing_ok=True)
-    args = json.loads((RUN / "commands.json").read_text("utf8"))[name]
+    commands = json.loads((RUN / "commands.json").read_text("utf8"))
+    args = commands[name]
     renderer = name == "virtual-renderer"
     probe = HTTPServer((HOST, int(os.environ["LOOM_RENDERER_PORT"])), CameraProbe) if renderer else None
     if probe:
@@ -153,8 +157,9 @@ def run(name):
         prefix = Path(args[0]).parents[1]
         os.environ["PATH"] = f"{prefix};{prefix}/Library/bin;{prefix}/Scripts;" + os.environ["PATH"]
     if renderer and "--matrix" in sys.argv:
+        simulator = SIMULATOR if SIMULATOR in commands else LEGACY_SIMULATOR
         prepare_matrix(os.environ["LOOM_VIRTUAL_URL"],
-                       yaml.safe_load((RUN / "virtual-backend.yaml").read_text("utf8")),
+                       yaml.safe_load((RUN / f"{simulator}.yaml").read_text("utf8")),
                        yaml.safe_load((RUN / "weaver.yaml").read_text("utf8")))
     if renderer:
         ct.WinDLL("kernel32").FreeConsole()
@@ -172,7 +177,7 @@ def run(name):
             else:
                 child.send_signal(signal.CTRL_BREAK_EVENT)
             try:
-                child.wait(12 if name == "virtual-backend" else 4)
+                child.wait(12 if name in (SIMULATOR, LEGACY_SIMULATOR) else 4)
             except sp.TimeoutExpired:
                 print("Shutdown timeout, closing job", flush=True)
             reader.join(timeout=1)
