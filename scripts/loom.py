@@ -17,20 +17,19 @@ from config import (
     PC,
     REPOS,
     SIM,
-    arena_config,
+    VIRTUAL_SERVER,
     has_serve,
     read,
     render,
-    save,
     settings,
 )
+from probe import snapshot
 from service import (
     HOST,
     LEGACY_SIMULATOR,
     PROBE_ERRORS,
     RUN,
     SIMULATOR,
-    frames,
     isolate,
     request,
 )
@@ -38,7 +37,6 @@ from service import (
 STATE = RUN / "session.json"
 URL_PATHS = {
     SIMULATOR: "/",
-    "virtual-renderer": "/health",
     "loom-gateway": "/health",
     "weaver": "/",
     "loom-arena": "/cloth/",
@@ -65,27 +63,46 @@ def report(busy):
         say(f"{port}  {name}  PID {pid}", 33)
 
 
+def validate_service(name, path):
+    path = Path(path)
+    child_env = os.environ.copy()
+    if name == "loom-gateway":
+        prefix = EXE[name].parents[1]
+        child_env["PATH"] = f"{prefix};{prefix}/Library/bin;{prefix}/Scripts;" + child_env["PATH"]
+    result = sp.run(
+        [EXE[name], "validate-config", "--config", path],
+        check=False,
+        timeout=30,
+        cwd=path.parent,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        encoding="utf8",
+        errors="replace",
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"{name} 配置校验失败: {detail}")
+
+
 def validate_arena(path):
-    sp.run([EXE["loom-arena"], "validate-config", "--config", path], check=True, timeout=30)
+    validate_service("loom-arena", path)
 
 
 def doctor(env, mode):
     version = sp.check_output([PC, "version"], stderr=sp.STDOUT).decode(errors="replace")
     say(next(line for line in version.splitlines() if "Version:" in line))
     arena = mode == "arena"
-    renderer = mode != "core" and (not arena or env["LOOM_RENDERER_MODE"] == "headed" or "--ui" in sys.argv)
     names = ["loom-gateway", "loom-arena" if arena else "weaver"]
     paths = [sys.executable, CONDA / "python.exe", REPOS / "loom-motion", REPOS / "loom-gateway",
              *(EXE[name] for name in names)]
     if mode != "core":
         names.append(SIMULATOR)
-        paths.extend([SIM, EXE[SIMULATOR]])
-    if renderer:
-        paths.extend([CHROME, SIM / "frontend/dist/index.html"])
-        names.append("virtual-renderer")
+        rack_file = SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena") else "virtual_rack.yaml")
+        paths.extend([SIM, EXE[SIMULATOR], rack_file, SIM / "config/device_profiles.yaml"])
+        paths.extend([CHROME, VIRTUAL_SERVER, SIM / "frontend/dist/index.html"])
     if arena:
-        paths.extend([ARENA / "config/arena.yaml", SIM / "config/presets/matrix_8.yaml",
-                      ARENA / "config/probes/naive_round_robin.yaml"])
+        paths.extend([ARENA / "config/arena.yaml", ARENA / "config/probes/naive_round_robin.yaml"])
     else:
         paths.extend([REPOS / "weaver", REPOS / "loom-eval/.venv/Scripts/loom-eval.exe"])
     paths.extend(p.with_name("python.exe") for p in paths.copy() if isinstance(p, Path) and ".venv" in p.parts)
@@ -98,13 +115,25 @@ def doctor(env, mode):
         for path in paths:
             if Path(path).name == "python.exe":
                 sp.run([path, "-B", "--version"], check=True, capture_output=True, timeout=10)
-        if arena:
-            with TemporaryDirectory(dir=RUN) as tmp:
-                path = Path(tmp) / "loom-arena.yaml"
-                save(path, arena_config(env, read(SIM / "config/presets/matrix_8.yaml")))
-                validate_arena(path)
-        else:
-            say("Weaver serve OK" if has_serve() else "未找到 serve，使用 infra", 36)
+        serve = False
+        if not arena:
+            serve = has_serve()
+            say("Weaver serve OK" if serve else "未找到 serve，使用 infra", 36)
+        effective = "infra" if mode == "dev" and not serve else mode
+        with TemporaryDirectory(dir=RUN) as tmp:
+            tmp_dir = Path(tmp)
+            for svc in render(env, effective, serve, run_dir=tmp_dir):
+                path = tmp_dir / f"{svc}.yaml"
+                if svc == SIMULATOR:
+                    manifest = Path(read(path)["cog_twin_dir"]) / "manifest.json"
+                    if not manifest.is_file():
+                        raise RuntimeError(f"缺失 {manifest}")
+                    say(f"OK  {manifest}")
+                validate_service(svc, path)
+                say(f"OK  {svc} validate-config")
+            sp.run([PC, "-f", tmp_dir / "stack.yaml", "--disable-dotenv", "--dry-run",
+                    "--log-file", tmp_dir / "validate.log"],
+                   check=True, timeout=15)
     checked = keys(names) if arena or mode == "core" else [
         k[:-5] for k in env if k.endswith("_PORT") and k != "LOOM_ARENA_PORT"
     ]
@@ -136,7 +165,7 @@ def current():
     if STATE.exists():
         state = json.loads(STATE.read_text("utf8"))
         if matched(state["pc"], str(RUN / "stack.yaml")) or matched(state["owner"], str(Path(__file__).resolve())):
-            state["names"] = [service_name(name) for name in state["names"]]
+            state["names"] = [service_name(name) for name in state["names"] if service_name(name) in KEYS]
             return state
 
 
@@ -152,20 +181,28 @@ def service_url(name, env):
 def health(name, env):
     url = env[KEYS[name] + "_URL"]
     info = request(url + "/health")
-    if name == "virtual-renderer":
-        cameras = request(env["LOOM_GATEWAY_URL"] + "/api/v1/racks/rack_01/cameras")["cameras"]
-        ids = frames(cameras, env["LOOM_VIRTUAL_URL"])
-        return "JPEG " + ", ".join(f"{c['cam_id']}#{i}" for c, i in zip(cameras, ids))
-    if name == SIMULATOR and info["grbl_port"] != int(env["LOOM_GRBL_PORT"]):
-        raise ValueError("GRBL port mismatch")
     if not (info.get("healthy") if name == "weaver" else info.get("status") == "ok"):
         raise ValueError(str(info))
+    if name == SIMULATOR:
+        if info["grbl_port"] != int(env["LOOM_GRBL_PORT"]):
+            raise ValueError("GRBL port mismatch")
+        port = int(env["LOOM_VIRTUAL_PORT"])
+        return "OK non-placeholder " + ", ".join(snapshot(port, cam) for cam in ("sentry", "hand"))
     return "OK"
 
 
 def check(state, display=False):
     env = state["env"]
     rows = processes(env)
+    if not display:
+        # During startup poll the scheduler first. Don't continually download
+        # both cameras while a downstream service is still waiting to start.
+        for name in state["names"]:
+            row = rows.get(name, {})
+            if not row.get("is_running") and row.get("exit_code", 0) > 0:
+                raise RuntimeError(f"{name} 已退出，退出码 {row['exit_code']}，请查看 .runtime/stack.log")
+            if row.get("is_ready") != "Ready":
+                return False
     ok = True
     if display:
         say(f"{'SERVICE':19} {'PORT':6} {'URL':30} {'PID':7} {'PROBE':10} HTTP", 36)
@@ -187,12 +224,6 @@ def check(state, display=False):
                 say(f"{name:19} {env[key+'_PORT']:6} {url:30} "
                     f"{row.get('pid') if running else 'DOWN'!s:7} {row.get('is_ready','-'):10} {result}",
                     32 if ready else 31)
-    if display and SIMULATOR in state["names"]:
-        if "virtual-renderer" in state["names"]:
-            label = "可见窗口" if env["LOOM_RENDERER_MODE"] == "headed" else "无头"
-            say(f"3D 页面由 {SIMULATOR} 提供，virtual-renderer 是 Chrome 渲染器（{label}）。", 36)
-        else:
-            say(f"{SIMULATOR} 提供 3D 仿真，本次未启动 Chrome 渲染器。", 36)
     return ok
 
 
@@ -269,7 +300,10 @@ def clean(env):
                 if name == SIMULATOR:
                     allowed.add(int(env["LOOM_GRBL_PORT"]))
                     configs.add(str(RUN / f"{LEGACY_SIMULATOR}.yaml"))
-                if (port in allowed and str(exe) in args and args[-3:-1] == ["serve", "--config"]
+                service_cmd = str(exe) in args and args[-3:-1] == ["serve", "--config"]
+                if name == SIMULATOR and args[-3:-1] == ["-B", str(VIRTUAL_SERVER)]:
+                    service_cmd = True
+                if (port in allowed and service_cmd
                         and args[-1] in configs
                         and proc.name().lower() in (exe.name.lower(), "python.exe")):
                     say(f"清理 {name} PID {pid}", 33)
@@ -289,6 +323,8 @@ def supervise(background):
     isolate()
     env, names = json.loads((RUN / "launch.json").read_text("utf8"))
     os.environ.update(env)
+    # The exec probe uses a simple executable name even when Python lives under a path with spaces.
+    os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
     args = [PC, "up", "-f", str(RUN / "stack.yaml"), "--disable-dotenv",
             "--address", HOST, "-p", env["LOOM_COMPOSE_PORT"], "--ordered-shutdown"]
     if background:
@@ -316,7 +352,7 @@ def up(env, mode):
         if mode == "dev":
             mode = "infra"
     if "--ui" in sys.argv:
-        env["LOOM_RENDERER_MODE"] = "headed"
+        env["LOOM_VIRTUAL_BROWSER"] = "headed"
     if mode == "arena" and not EXE["loom-arena"].is_file():
         raise RuntimeError("未安装 Arena，请在 loom-arena 目录执行 .\\.venv\\Scripts\\python.exe -m pip install -e .")
     if mode == "core" and not env.get("LOOM_SERIAL_DEVICE"):
@@ -341,7 +377,8 @@ def up(env, mode):
         supervisor = sp.Popen([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "_host"],
                               creationflags=sp.CREATE_NEW_CONSOLE, startupinfo=startup,
                               stdin=sp.DEVNULL, stdout=log, stderr=log)
-    deadline = time.monotonic() + 100
+    # Allow the full first-frame probe window plus gateway and Weaver startup.
+    deadline = time.monotonic() + 240
     reason = "等待探针"
     try:
         while supervisor.poll() is None and time.monotonic() < deadline:
@@ -385,7 +422,8 @@ def main(action):
             stop(state)
         else:
             ok = check(state, True)
-            show_web(state)
+            if "--web" in sys.argv:
+                show_web(state)
             if not ok:
                 raise RuntimeError("部分服务未就绪")
     else:

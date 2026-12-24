@@ -1,4 +1,4 @@
-"""Process tree isolation and camera readiness for the Windows workspace."""
+"""Own one process-compose service and all its children in a Windows Job."""
 import ctypes as ct
 import json
 import os
@@ -9,12 +9,11 @@ import sys
 import threading
 import time
 from http.client import HTTPException
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import ClassVar
 from urllib.request import ProxyHandler, Request, build_opener
 
 import yaml
+from probe import get
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / ".runtime"
@@ -88,44 +87,20 @@ def prepare_matrix(base, rack, weaver):
         print(f"{key}  {mode}", flush=True)
 
 
-def frames(cameras, base):
-    ids = []
-    if not cameras:
-        raise ValueError("no cameras")
-    for camera in cameras:
-        url = camera["snapshot_url"]
-        if not url.startswith(base + "/api/cameras/"):
-            raise ValueError("unexpected snapshot URL " + url)
-        with http.open(url, timeout=3) as image:
-            if image.headers.get("X-Loom-Frame-Placeholder") == "1" or image.read(2) != b"\xff\xd8":
-                raise ValueError("placeholder " + url)
-            ids.append(image.headers["X-Loom-Frame-Id"])
-    return ids
-
-
-class CameraProbe(BaseHTTPRequestHandler):
-    recent: ClassVar[dict[int, tuple[str, float]]] = {}
-
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):
+def wait_backend(child, stopping):
+    port = int(os.environ["LOOM_VIRTUAL_PORT"])
+    deadline = time.monotonic() + 60
+    while not stopping():
+        if child.poll() is not None:
+            raise RuntimeError(f"Backend exited before /health (exit {child.returncode})")
         try:
-            base = os.environ["LOOM_VIRTUAL_URL"]
-            ids = frames(request(base + "/api/cameras")["cameras"], base)
-            for index, frame in enumerate(ids):
-                previous, changed = self.recent.get(index, (None, 0))
-                if frame != previous:
-                    self.recent[index] = frame, time.monotonic()
-                elif time.monotonic() - changed > 5:
-                    raise ValueError("stale camera")
-            self.send_response(200)
-            data = {"frames": ids}
-        except PROBE_ERRORS as exc:
-            self.send_response(503)
-            data = {"error": str(exc)}
-        self.end_headers()
-        self.wfile.write(json.dumps(data).encode())
+            get(port, "/health")
+            return True
+        except (HTTPException, OSError, ValueError) as exc:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Backend /health failed: {exc}") from exc
+            time.sleep(.2)
+    return False
 
 
 def close_windows(pid):
@@ -135,10 +110,36 @@ def close_windows(pid):
     def close(hwnd, _):
         owner = ct.c_ulong()
         user.GetWindowThreadProcessId(ct.c_void_p(hwnd), ct.byref(owner))
-        if owner.value == pid:
+        if owner.value != pid:
+            return True
+        window_class = ct.create_unicode_buffer(64)
+        user.GetClassNameW(ct.c_void_p(hwnd), window_class, len(window_class))
+        if window_class.value == "Chrome_WidgetWin_1":
             user.PostMessageW(ct.c_void_p(hwnd), 0x10, 0, 0)
         return True
     user.EnumWindows(close, 0)
+
+
+def wait_exit(proc, timeout):
+    try:
+        proc.wait(timeout)
+    except sp.TimeoutExpired:
+        print(f"Shutdown timeout for PID {proc.pid}, closing job", flush=True)
+
+
+def shutdown(child, browser):
+    # Let Uvicorn close the stage WebSocket while Chrome can still acknowledge
+    # the handshake. Job close covers timeouts and forced wrapper termination.
+    deadline = time.monotonic() + 12
+    if child.poll() is None:
+        try:
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+        except OSError:
+            child.terminate()
+        wait_exit(child, 9 if browser else 4)
+    if browser and browser.poll() is None:
+        close_windows(browser.pid)
+        wait_exit(browser, max(0, deadline - time.monotonic()))
 
 
 def run(name):
@@ -147,50 +148,48 @@ def run(name):
         stream.reconfigure(newline="\n")  # our own prints/tracebacks: LF only
     stop = RUN / (name + ".stop")
     stop.unlink(missing_ok=True)
-    commands = json.loads((RUN / "commands.json").read_text("utf8"))
-    args = commands[name]
-    renderer = name == "virtual-renderer"
-    probe = HTTPServer((HOST, int(os.environ["LOOM_RENDERER_PORT"])), CameraProbe) if renderer else None
-    if probe:
-        probe.timeout = .2
+    requested = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGBREAK, signal.SIGTERM):
+        signal.signal(sig, lambda *_: requested.set())
+
+    def stopping():
+        return requested.is_set() or stop.exists()
+
+    spec = json.loads((RUN / "commands.json").read_text("utf8"))[name]
+    args = spec["command"]
     if name == "loom-gateway":
         prefix = Path(args[0]).parents[1]
         os.environ["PATH"] = f"{prefix};{prefix}/Library/bin;{prefix}/Scripts;" + os.environ["PATH"]
-    if renderer and "--matrix" in sys.argv:
-        simulator = SIMULATOR if SIMULATOR in commands else LEGACY_SIMULATOR
-        prepare_matrix(os.environ["LOOM_VIRTUAL_URL"],
-                       yaml.safe_load((RUN / f"{simulator}.yaml").read_text("utf8")),
-                       yaml.safe_load((RUN / "weaver.yaml").read_text("utf8")))
-    if renderer:
-        ct.WinDLL("kernel32").FreeConsole()
-        flags = sp.CREATE_NEW_PROCESS_GROUP | sp.CREATE_NO_WINDOW
-    else:
-        flags = sp.CREATE_NEW_PROCESS_GROUP
-    child = sp.Popen(args, cwd=RUN, creationflags=flags,
+    browser = None
+    child = sp.Popen(args, cwd=RUN, creationflags=sp.CREATE_NEW_PROCESS_GROUP,
                      stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT)
     reader = threading.Thread(target=relay, args=(child.stdout,), daemon=True)
     reader.start()
-    while child.poll() is None:
-        if stop.exists():
-            if renderer:
-                close_windows(child.pid)
-            else:
-                child.send_signal(signal.CTRL_BREAK_EVENT)
-            try:
-                child.wait(12 if name in (SIMULATOR, LEGACY_SIMULATOR) else 4)
-            except sp.TimeoutExpired:
-                print("Shutdown timeout, closing job", flush=True)
-            reader.join(timeout=1)
-            return 0
-        if probe:
-            probe.handle_request()
-        else:
-            try:
-                child.wait(.2)
-            except sp.TimeoutExpired:
-                pass
-    reader.join(timeout=1)
-    return child.returncode
+    try:
+        if name == SIMULATOR:
+            if not wait_backend(child, stopping):
+                return 0
+            if "--matrix" in sys.argv:
+                prepare_matrix(os.environ["LOOM_VIRTUAL_URL"],
+                               yaml.safe_load((RUN / f"{name}.yaml").read_text("utf8")),
+                               yaml.safe_load((RUN / "weaver.yaml").read_text("utf8")))
+            if stopping():
+                return 0
+            with (RUN / "chromium.log").open("wb") as log:
+                browser = sp.Popen(spec["browser"], cwd=RUN, stdin=sp.DEVNULL, stdout=log, stderr=log,
+                                   creationflags=sp.CREATE_NEW_PROCESS_GROUP | sp.CREATE_NO_WINDOW)
+            print(f"Chromium PID {browser.pid}, log: {log.name}", flush=True)
+        while not stopping():
+            if child.poll() is not None:
+                return child.returncode or 1
+            if browser and browser.poll() is not None:
+                print(f"Chromium exited ({browser.returncode}), see .runtime/chromium.log", flush=True)
+                return browser.returncode or 1
+            requested.wait(.2)
+        return 0
+    finally:
+        shutdown(child, browser)
+        reader.join(timeout=1)
 
 
 if __name__ == "__main__":

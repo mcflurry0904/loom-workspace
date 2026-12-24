@@ -6,33 +6,26 @@ processes:
   virtual-loom-3d:
     namespace: virtual
     entrypoint: [python, -B, scripts/service.py, virtual-loom-3d]
-    readiness_probe: &probe
-      http_get: {host: 127.0.0.1, port: "${LOOM_VIRTUAL_PORT}", path: /health}
-      period_seconds: 1
-      timeout_seconds: 3
-      failure_threshold: 60
+    readiness_probe:
+      exec:
+        command: python.exe -B -S scripts/probe.py ${LOOM_VIRTUAL_PORT}
+      initial_delay_seconds: 5
+      period_seconds: 2
+      timeout_seconds: 10
+      failure_threshold: 90
     shutdown: &shutdown
       command: echo stop > .runtime/virtual-loom-3d.stop
       timeout_seconds: 15
-  virtual-renderer:
-    namespace: virtual
-    entrypoint: [python, -B, scripts/service.py, virtual-renderer]
-    depends_on: &simulator
-      virtual-loom-3d: {condition: process_healthy}
-    readiness_probe:
-      <<: *probe
-      http_get: {host: 127.0.0.1, port: "${LOOM_RENDERER_PORT}", path: /health}
-    shutdown:
-      <<: *shutdown
-      command: echo stop > .runtime/virtual-renderer.stop
-      timeout_seconds: 6
   loom-gateway:
     namespace: core
     entrypoint: [python, -B, scripts/service.py, loom-gateway]
-    depends_on: *simulator
-    readiness_probe:
-      <<: *probe
+    depends_on:
+      virtual-loom-3d: {condition: process_healthy}
+    readiness_probe: &probe
       http_get: {host: 127.0.0.1, port: "${LOOM_GATEWAY_PORT}", path: /health}
+      period_seconds: 1
+      timeout_seconds: 3
+      failure_threshold: 60
     shutdown:
       <<: *shutdown
       command: echo stop > .runtime/loom-gateway.stop
@@ -42,23 +35,10 @@ processes:
     entrypoint: [python, -B, scripts/service.py, weaver]
     depends_on:
       loom-gateway: {condition: process_healthy}
-      virtual-renderer: {condition: process_healthy}
     readiness_probe:
       <<: *probe
       http_get: {host: 127.0.0.1, port: "${WEAVER_API_PORT}", path: /health}
     shutdown:
       <<: *shutdown
       command: echo stop > .runtime/weaver.stop
-      timeout_seconds: 6
-  loom-arena:
-    namespace: app
-    entrypoint: [python, -B, scripts/service.py, loom-arena]
-    depends_on:
-      loom-gateway: {condition: process_healthy}
-    readiness_probe:
-      <<: *probe
-      http_get: {host: 127.0.0.1, port: "${LOOM_ARENA_PORT}", path: /health}
-    shutdown:
-      <<: *shutdown
-      command: echo stop > .runtime/loom-arena.stop
       timeout_seconds: 6
