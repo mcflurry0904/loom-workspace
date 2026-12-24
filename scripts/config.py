@@ -15,7 +15,6 @@ GW = REPOS / "loom-gateway"
 WEAVER = REPOS / "weaver"
 ARENA = REPOS / "loom-arena"
 CONDA = Path.home() / "miniconda3/envs/loom-motion"
-CHROME = Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"
 VIRTUAL_SERVER = ROOT / "scripts/virtual_server.py"
 PC = shutil.which("process-compose.exe") or str(Path.home() / ".local/bin/process-compose.exe")
 EXE = {
@@ -30,6 +29,25 @@ KEYS = {
     "weaver": "WEAVER_API",
     "loom-arena": "LOOM_ARENA",
 }
+
+
+def find_chrome():
+    candidates = []
+    if override := os.environ.get("LOOM_CHROME_PATH"):
+        candidates.append(Path(override).expanduser())
+    for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        if base := os.environ.get(key):
+            candidates.append(Path(base) / "Google/Chrome/Application/chrome.exe")
+    for path in candidates:
+        if path.is_file():
+            return path
+    if path := shutil.which("chrome"):
+        return Path(path)
+    # Keep a concrete path for the startup diagnostic, even on a minimal host.
+    return candidates[0] if candidates else Path("chrome.exe")
+
+
+CHROME = find_chrome()
 
 
 def resolve_path(value, src_dir, config_dir, repo_dir):
@@ -51,29 +69,54 @@ def resolve_path(value, src_dir, config_dir, repo_dir):
 
 def settings():
     env = {}
-    for line in (ROOT / ".env").read_text("utf-8-sig").splitlines():
+    lines = {}
+    for number, line in enumerate((ROOT / ".env").read_text("utf-8-sig").splitlines(), 1):
         line = line.split("#")[0].strip()
-        if line:
-            key, value = line.split("=", 1)
-            env[key.strip()] = value.strip().strip("\"'")
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise ValueError(f".env 第 {number} 行请写成 变量名=值，当前是 {line!r}")
+        env[key] = value.strip().strip("\"'")
+        lines[key] = number
     # Existing local .env files predate Arena. Keep their Weaver port intact.
     env.setdefault("LOOM_ARENA_PORT", "8791")
     env.setdefault("LOOM_ARENA_HOST", HOST)
     if env["LOOM_ARENA_HOST"] not in (HOST, "0.0.0.0"):
         raise ValueError("LOOM_ARENA_HOST = 127.0.0.1 / 0.0.0.0")
-    ports = set()
+    ports = {}
     for key in [*KEYS.values(), "LOOM_GRBL", "LOOM_COMPOSE", "LOOM_EVAL", "LOOM_CAMERA"]:
-        port = int(env[key + "_PORT"])
-        if not 1 <= port <= 65535 or port in ports:
-            raise ValueError(f".env 端口无效或重复 {key} {port}")
-        env[key + "_PORT"] = str(port)
-        ports.add(port)
-        url = f"http://{HOST}:{port}"
-        if key in KEYS.values() or key == "LOOM_COMPOSE":
-            raw = env.get(key + "_URL", url)
-            if re.sub(r"\$\{(\w+)\}", lambda m: env[m[1]], raw) != url:
-                raise ValueError(f".env {key}_URL 应为 {url}")
-            env[key + "_URL"] = url
+        name = key + "_PORT"
+        if name not in env:
+            raise ValueError(f".env 缺少端口 {name}")
+        try:
+            port = int(env[name])
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f".env {name} 应为 1 到 65535 的整数，当前是 {env[name]!r}") from None
+        if port in ports:
+            raise ValueError(f".env {name} 与 {ports[port]} 端口重复 {port}")
+        env[name] = str(port)
+        ports[port] = name
+
+    for name, number in lines.items():
+        if "${" not in env[name]:
+            continue
+        try:
+            value = re.sub(r"\$\{(\w+)\}", lambda m: env[m[1]], env[name])
+        except KeyError as exc:
+            raise ValueError(f".env 第 {number} 行 {name} 引用了未知变量 {exc.args[0]}") from None
+        if "${" in value:
+            raise ValueError(f".env 第 {number} 行 {name} 变量引用格式错误，请写成 ${{变量名}}")
+        env[name] = value
+    for key in [*KEYS.values(), "LOOM_COMPOSE"]:
+        name = key + "_URL"
+        url = f"http://{HOST}:{env[key + '_PORT']}"
+        if env.get(name, url) != url:
+            raise ValueError(f".env {name} 应为 {url}")
+        env[name] = url
     if env.setdefault("LOOM_VIRTUAL_BROWSER", "headless") not in ("headless", "headed"):
         raise ValueError("LOOM_VIRTUAL_BROWSER = headless / headed")
     env.setdefault("LOOM_COG_TWIN_DIR", os.environ.get("LOOM_COG_TWIN_DIR", ""))
@@ -196,7 +239,8 @@ def render(env, mode, serve, run_dir=None):
             rack["hardware"]["serial_port"] = env["LOOM_SERIAL_DEVICE"]
             for camera in rack["hardware"]["cameras"]:
                 for key in ("snapshot_url", "mjpeg_url"):
-                    camera[key] = re.sub(r":\d+/", ":" + env["LOOM_CAMERA_PORT"] + "/", camera[key])
+                    if camera.get(key):
+                        camera[key] = re.sub(r":\d+(?=/|$)", ":" + env["LOOM_CAMERA_PORT"], camera[key])
         else:
             rack["virtual"].update(daemon_base_url=env["LOOM_VIRTUAL_URL"],
                                    grbl_socket_url=f"socket://{HOST}:{port('LOOM_GRBL')}")

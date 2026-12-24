@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 import threading
 import time
+from ctypes import wintypes as wt
 from http.client import HTTPException
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
@@ -52,12 +53,17 @@ def isolate():
     # Win64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION. The only handle is
     # non-inheritable and lives until this supervisor exits.
     kernel = ct.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.restype = ct.c_void_p
-    job = ct.c_void_p(kernel.CreateJobObjectW(None, None))
+    kernel.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wt.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wt.HANDLE, ct.c_int, wt.LPVOID, wt.DWORD]
+    kernel.SetInformationJobObject.restype = wt.BOOL
+    kernel.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+    kernel.AssignProcessToJobObject.restype = wt.BOOL
+    job = kernel.CreateJobObjectW(None, None)
     info = ct.create_string_buffer(144)
     ct.c_uint32.from_buffer(info, 16).value = 0x2000  # KILL_ON_JOB_CLOSE
     if not (job and kernel.SetInformationJobObject(job, 9, info, len(info))
-            and kernel.AssignProcessToJobObject(job, ct.c_void_p(-1))):
+            and kernel.AssignProcessToJobObject(job, wt.HANDLE(-1))):
         raise ct.WinError(ct.get_last_error())
 
 
@@ -104,18 +110,27 @@ def wait_backend(child, stopping):
 
 
 def close_windows(pid):
-    user = ct.windll.user32
+    user = ct.WinDLL("user32", use_last_error=True)
+    enum_proc = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    user.EnumWindows.argtypes = [enum_proc, wt.LPARAM]
+    user.EnumWindows.restype = wt.BOOL
+    user.GetWindowThreadProcessId.argtypes = [wt.HWND, wt.LPDWORD]
+    user.GetWindowThreadProcessId.restype = wt.DWORD
+    user.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ct.c_int]
+    user.GetClassNameW.restype = ct.c_int
+    user.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user.PostMessageW.restype = wt.BOOL
 
-    @ct.WINFUNCTYPE(ct.c_bool, ct.c_void_p, ct.c_void_p)
+    @enum_proc
     def close(hwnd, _):
-        owner = ct.c_ulong()
-        user.GetWindowThreadProcessId(ct.c_void_p(hwnd), ct.byref(owner))
+        owner = wt.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ct.byref(owner))
         if owner.value != pid:
             return True
         window_class = ct.create_unicode_buffer(64)
-        user.GetClassNameW(ct.c_void_p(hwnd), window_class, len(window_class))
+        user.GetClassNameW(hwnd, window_class, len(window_class))
         if window_class.value == "Chrome_WidgetWin_1":
-            user.PostMessageW(ct.c_void_p(hwnd), 0x10, 0, 0)
+            user.PostMessageW(hwnd, 0x10, 0, 0)
         return True
     user.EnumWindows(close, 0)
 
@@ -188,8 +203,11 @@ def run(name):
             requested.wait(.2)
         return 0
     finally:
-        shutdown(child, browser)
-        reader.join(timeout=1)
+        try:
+            shutdown(child, browser)
+            reader.join(timeout=1)
+        finally:
+            stop.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

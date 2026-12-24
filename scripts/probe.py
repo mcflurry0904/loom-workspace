@@ -2,6 +2,8 @@
 import sys
 from http.client import HTTPConnection, HTTPException
 
+CAMERAS = ("sentry", "hand")
+
 
 def get(port, path):
     # No proxy or redirect handling. Only a 200 from this exact endpoint counts.
@@ -33,7 +35,8 @@ def snapshot(port, camera="sentry"):
 
 if __name__ == "__main__":
     try:
-        print("HTTP 200 non-placeholder", snapshot(int(sys.argv[1])))
+        port = int(sys.argv[1])
+        print("HTTP 200 non-placeholder", ", ".join(snapshot(port, cam) for cam in CAMERAS))
     except (HTTPException, OSError, ValueError, IndexError) as exc:
         print(f"Not ready: {exc}", file=sys.stderr)
         sys.exit(1)

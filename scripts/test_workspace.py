@@ -1,5 +1,6 @@
 """Render the real local presets in isolation. Never launch a driver or open a serial port."""
 
+import io
 import json
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import config
 import loom
@@ -34,6 +35,8 @@ class WorkspaceTests(unittest.TestCase):
             (config, "ROOT", self.root),
             (config, "RUN", self.run_dir),
             (loom, "RUN", self.run_dir),
+            (loom, "STATE", self.run_dir / "session.json"),
+            (service, "RUN", self.run_dir),
         ):
             mock = patch.object(obj, name, value)
             mock.start()
@@ -164,14 +167,11 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_web_targets_active_app(self):
         env = config.settings()
-        with (
-            patch.object(sys, "argv", ["loom.py", "status", "--web"]),
-            patch.object(loom.os, "startfile") as browser,
-        ):
-            loom.show_web({"names": ["loom-arena"], "env": env})
+        with patch.object(loom.os, "startfile") as browser, patch.object(loom, "say"):
+            loom.show_web({"names": ["loom-arena"], "env": env}, web=True)
             browser.assert_called_once_with(env["LOOM_ARENA_URL"] + "/cloth/")
             browser.reset_mock()
-            loom.show_web({"names": ["weaver"], "env": env})
+            loom.show_web({"names": ["weaver"], "env": env}, web=True)
             browser.assert_called_once_with(env["WEAVER_API_URL"] + "/")
 
     def test_probe_requires_ready_arena(self):
@@ -272,6 +272,334 @@ class WorkspaceTests(unittest.TestCase):
             loom.validate_service(svc, self.run_dir / f"{svc}.yaml")
 
 
+    def test_env_errors_identify_setting_or_line(self):
+        good = self.env_file.read_text("utf8")
+        for source, expected in (
+            (good.replace("LOOM_GATEWAY_PORT=8760", ""), "缺少端口 LOOM_GATEWAY_PORT"),
+            (good.replace("8760", "bad"), "LOOM_GATEWAY_PORT 应为"),
+            ("# comment\nBROKEN\n" + good, "第 2 行.*BROKEN"),
+            (good.replace("{LOOM_GATEWAY_PORT}", "{BAD_PORT}"), "LOOM_GATEWAY_URL.*未知变量 BAD_PORT"),
+            (good.replace("{LOOM_GATEWAY_PORT}", "{LOOM_GATEWAY_PORT"), "LOOM_GATEWAY_URL.*格式错误"),
+        ):
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                self.env_file.write_text(source, "utf8")
+                config.settings()
+
+    def test_chrome_search_order_and_missing_program_files(self):
+        paths = [self.root / str(i) for i in range(4)]
+        env = dict(zip(("LOOM_CHROME_PATH", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"), map(str, paths)))
+        candidates = [paths[0], *(p / "Google/Chrome/Application/chrome.exe" for p in paths[1:])]
+        for candidate in candidates:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.touch()
+        with patch.dict(config.os.environ, env, clear=True), patch.object(config.shutil, "which") as which:
+            for candidate in candidates:
+                self.assertEqual(config.find_chrome(), candidate)
+                candidate.unlink()
+            which.assert_not_called()
+            config.os.environ.clear()
+            which.return_value = "D:/browser/chrome.exe"
+            self.assertEqual(config.find_chrome(), Path(which.return_value))
+            which.assert_called_once_with("chrome")
+
+    def test_core_camera_urls_allow_missing_or_empty_values(self):
+        original_read = config.read
+
+        def with_cameras(path):
+            data = original_read(path)
+            if path.name == "hardware.yaml":
+                data["racks"]["rack_01"]["hardware"]["cameras"] = [
+                    {"snapshot_url": "http://localhost:1234", "mjpeg_url": "http://localhost:1234/live"},
+                    {"snapshot_url": None}, {"mjpeg_url": ""},
+                ]
+            return data
+
+        with patch.object(config, "read", side_effect=with_cameras):
+            self.graph("core", True, LOOM_SERIAL_DEVICE="COM3", LOOM_CAMERA_PORT="18888")
+        cameras = config.read(self.run_dir / "loom-gateway.yaml")["racks"]["rack_01"]["hardware"]["cameras"]
+        self.assertEqual(cameras, [
+            {"snapshot_url": "http://localhost:18888", "mjpeg_url": "http://localhost:18888/live"},
+            {"snapshot_url": None}, {"mjpeg_url": ""},
+        ])
+
+    def test_argparse_rejects_bad_commands_before_dispatch(self):
+        with patch.object(loom, "current") as current, patch.object(loom, "settings") as settings:
+            for argv in ([], ["typo"], ["down", "--ui"], ["status", "infra"], ["doctor", "--detached"],
+                         ["up", "typo"], ["up", "core", "--ui"], ["up", "infra", "--web"],
+                         ["probe", "--actions-per-slot", "0"], ["up", "--we"]):
+                with self.subTest(argv=argv), patch.object(sys, "stderr", new_callable=io.StringIO) as errors:
+                    with self.assertRaises(SystemExit) as result:
+                        loom.main(argv)
+                    self.assertEqual(result.exception.code, 2)
+                    self.assertIn("usage:", errors.getvalue())
+            current.assert_not_called()
+            settings.assert_not_called()
+        self.assertEqual(loom.parse_args(["doctor"]).mode, "dev")
+        self.assertTrue(loom.parse_args(["up", "infra", "--detached"]).detached)
+        self.assertTrue(loom.parse_args(["status", "--web"]).web)
+        self.assertEqual(loom.parse_args(["probe", "--baseline=run_1"]).baseline, "run_1")
+
+    def test_up_locks_byte_zero_and_releases_before_foreground_wait(self):
+        lock = self.run_dir / "lock"
+        lock.write_bytes(b"old lock")
+
+        def assert_locked(*_):
+            with self.assertRaisesRegex(RuntimeError, "已有另一个启动命令"), loom.startup_lock():
+                self.fail("lock was not held")
+            return Mock(), {}
+
+        def assert_released(*_):
+            lock.unlink()  # Windows refuses to delete a file with an open handle.
+            with loom.startup_lock():
+                pass
+
+        with (
+            patch.object(loom, "prepare", side_effect=assert_locked) as prepare,
+            patch.object(loom, "start_compose", side_effect=assert_locked) as launch,
+            patch.object(loom, "supervise", side_effect=assert_released) as wait,
+        ):
+            with lock.open("r+b") as held:
+                loom.msvcrt.locking(held.fileno(), loom.msvcrt.LK_NBLCK, 1)
+                with self.assertRaisesRegex(RuntimeError, "已有另一个启动命令"):
+                    loom.up({}, "infra")
+                prepare.assert_not_called()
+            loom.up({}, "infra")
+            launch.assert_called_once_with(False)
+            wait.assert_called_once()
+
+    def test_up_releases_lock_after_errors_and_before_background_checks(self):
+        supervisor = Mock(pid=123)
+        supervisor.poll.return_value = None
+        state = {"owner": [123, 1]}
+
+        def check_unlocked(*args, **kwargs):
+            with loom.startup_lock():
+                return True
+
+        with (
+            patch.object(loom, "prepare", side_effect=[ValueError("bad"), None]),
+            patch.object(loom, "start_background", return_value=supervisor),
+            patch.object(loom, "current", return_value=state),
+            patch.object(loom, "check", side_effect=check_unlocked) as check,
+            patch.object(loom, "show_web") as show,
+        ):
+            with self.assertRaisesRegex(ValueError, "bad"):
+                loom.up({}, "infra")
+            loom.up({}, "arena", detached=True, web=True)
+            check.assert_called_once_with(state, show_ready=True)
+            show.assert_called_once_with(state, True)
+
+    def test_early_supervisor_exit_includes_code_and_last_15_lines(self):
+        supervisor = Mock()
+        supervisor.poll.return_value = 17
+        log = self.run_dir / "stack.log"
+        log.write_text("".join(f"log {n}\n" for n in range(20)), "utf8")
+        with (
+            patch.object(loom, "prepare"),
+            patch.object(loom, "start_background", return_value=supervisor),
+            patch.object(loom, "current", return_value=None),
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+            self.assertRaisesRegex(RuntimeError, "supervisor.*退出码 17"),
+        ):
+            loom.up({}, "infra", detached=True)
+        self.assertEqual(out.getvalue().splitlines()[1:], [f"log {n}" for n in range(5, 20)])
+        supervisor.kill.assert_not_called()
+
+    def test_check_collects_once_and_only_prints_complete_table_on_startup(self):
+        env = config.settings()
+        names = [config.SIMULATOR, "loom-gateway"]
+        state = {"names": names, "env": env}
+        rows = {name: {"is_running": True, "is_ready": "Ready", "pid": 123} for name in names}
+        with (
+            patch.object(loom, "processes", return_value=rows),
+            patch.object(loom, "request", return_value={"status": "ok", "grbl_port": 8761}) as get,
+            patch.object(loom, "snapshot", return_value="frame") as capture,
+            patch.object(loom, "say") as say,
+        ):
+            rows["loom-gateway"]["is_ready"] = "Pending"
+            self.assertFalse(loom.check(state, show_ready=True))
+            get.assert_not_called()
+            capture.assert_not_called()
+            rows["loom-gateway"]["is_ready"] = "Ready"
+            get.side_effect = [{"status": "ok", "grbl_port": 8761}, TimeoutError("late")]
+            self.assertFalse(loom.check(state, show_ready=True))
+            say.assert_not_called()
+            get.reset_mock(side_effect=True)
+            capture.reset_mock()
+            self.assertTrue(loom.check(state, show_ready=True))
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(capture.call_args_list, [call(8770, "sentry"), call(8770, "hand")])
+            self.assertEqual(say.call_count, 3)
+            get.side_effect = TimeoutError("late")
+            self.assertFalse(loom.check(state, display=True))
+            self.assertEqual(say.call_count, 6)
+
+    def test_arena_mobile_link_only_for_lan_and_no_packet_sent(self):
+        env = config.settings()
+        arena = {"names": ["loom-arena"], "env": env}
+        with (
+            patch.object(loom.socket, "socket") as udp,
+            patch.object(loom.os, "startfile") as browser,
+            patch.object(loom, "say") as say,
+        ):
+            sock = udp.return_value.__enter__.return_value
+            sock.getsockname.return_value = ("192.168.1.40", 4321)
+            loom.show_web(arena)
+            env.update(LOOM_ARENA_HOST="0.0.0.0", LOOM_ARENA_PORT="18791", LOOM_ARENA_URL="http://127.0.0.1:18791")
+            loom.show_web({"names": ["weaver"], "env": env})
+            udp.assert_not_called()
+            loom.show_web(arena)
+            sock.connect.assert_called_once_with(("10.255.255.255", 1))
+            sock.send.assert_not_called()
+            sock.sendto.assert_not_called()
+            say.assert_called_with("手机局域网访问  http://192.168.1.40:18791/cloth/", 36)
+            browser.assert_not_called()
+            sock.connect.side_effect = OSError()
+            say.reset_mock()
+            loom.show_web(arena, web=True)
+            say.assert_called_once()
+            browser.assert_called_once_with("http://127.0.0.1:18791/cloth/")
+
+    def test_clean_only_targets_owned_processes_and_managed_ports(self):
+        env = config.settings()
+        stack = str(self.run_dir / "stack.yaml")
+
+        def compose(pid, path, name="process-compose.exe"):
+            proc = Mock(pid=pid, info={"name": name})
+            proc.cmdline.return_value = [name, "up", "-f", path, "--disable-dotenv"]
+            return proc
+
+        orphan = compose(1, stack)
+        foreign = [compose(2, stack + ".other"), compose(3, str(self.root / "stack.yaml")),
+                   compose(4, stack, "other.exe")]
+        external = [Mock(status="LISTEN", laddr=Mock(port=p), pid=p) for p in (8780, 8888)]
+        with (
+            patch.object(loom.psutil, "process_iter", return_value=[orphan, *foreign]),
+            patch.object(loom.psutil, "net_connections", return_value=external),
+            patch.object(loom.psutil, "Process") as by_pid,
+            patch.object(loom, "say"),
+        ):
+            loom.clean(env)
+            by_pid.assert_not_called()
+            orphan.kill.assert_called_once()
+            orphan.wait.assert_called_once_with(5)
+            for proc in foreign:
+                proc.kill.assert_not_called()
+        self.assertEqual(set(loom.MANAGED), {
+            "LOOM_VIRTUAL", "LOOM_GRBL", "LOOM_GATEWAY", "WEAVER_API", "LOOM_ARENA", "LOOM_COMPOSE",
+        })
+
+    def test_clean_preserves_unknown_listener_and_active_session(self):
+        env = config.settings()
+        with (
+            patch.object(loom, "current", return_value={"owner": [1, 1]}) as current,
+            patch.object(loom.psutil, "pid_exists", return_value=True),
+            patch.object(loom.psutil, "process_iter", return_value=[]) as processes,
+            patch.object(loom, "listeners", return_value={(8800, 123)}),
+            patch.object(loom.psutil, "Process") as by_pid,
+            patch.object(loom, "say"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "请先 down"):
+                loom.clean(env)
+            processes.assert_not_called()
+            current.return_value = None
+            by_pid.return_value.cmdline.return_value = ["process-compose.exe", "up", "-f", "stack.yaml"]
+            with self.assertRaisesRegex(RuntimeError, "已保留"):
+                loom.clean(env)
+            by_pid.return_value.kill.assert_not_called()
+
+    def test_doctor_checks_only_selected_services_and_ports(self):
+        env = config.settings()
+        env["LOOM_SERIAL_DEVICE"] = "COM3"
+        for repo in ("loom-motion", "loom-gateway"):
+            (self.root / repo).mkdir()
+        common = {"LOOM_COMPOSE", "LOOM_GATEWAY"}
+        virtual = common | {"LOOM_VIRTUAL", "LOOM_GRBL"}
+        with (
+            patch.object(loom, "REPOS", self.root),
+            patch.object(loom, "has_serve", return_value=True) as serve,
+            patch.object(loom.sp, "check_output", return_value=b"Version: test"),
+            patch.object(loom.sp, "run"),
+            patch.object(loom, "validate_service"),
+            patch.object(loom, "say") as say,
+            patch.object(loom, "listeners", return_value=set()) as listeners,
+        ):
+            for mode, expected in (
+                ("infra", virtual), ("dev", virtual | {"WEAVER_API"}),
+                ("core", common | {"WEAVER_API"}), ("arena", virtual | {"LOOM_ARENA"}),
+            ):
+                with self.subTest(mode=mode):
+                    serve.reset_mock()
+                    say.reset_mock()
+                    loom.doctor(env, mode)
+                    self.assertEqual(set(listeners.call_args.args[1]), expected)
+                    self.assertTrue(any("loom-eval.exe" in msg.args[0] and msg.args[1] == 33
+                                        for msg in say.call_args_list if len(msg.args) > 1))
+                    if mode in ("infra", "arena"):
+                        serve.assert_not_called()
+                        self.assertNotIn(loom.EXE["weaver"], loom.required_files(mode))
+                    if mode == "core":
+                        self.assertNotIn(loom.CHROME, loom.required_files(mode))
+
+    def test_preflight_missing_tool_or_manifest_stops_before_launch(self):
+        env = config.settings()
+        with patch.object(loom, "start_compose") as launch:
+            with (
+                patch.object(loom, "PC", str(self.root / "absent.exe")),
+                self.assertRaisesRegex(RuntimeError, r"absent\.exe.*loom\.ps1 doctor"),
+            ):
+                loom.up(env, "infra")
+            env["LOOM_COG_TWIN_DIR"] = str(self.root / "missing_twin")
+            with self.assertRaisesRegex(RuntimeError, r"missing_twin.*manifest\.json.*loom\.ps1 doctor"):
+                loom.up(env, "infra")
+            launch.assert_not_called()
+
+    def test_stop_only_clears_matching_session_after_ports_release(self):
+        state = {"env": config.settings(), "owner": [1, 1], "pc": [2, 2], "names": ["loom-gateway"]}
+        loom.STATE.write_text(json.dumps(state), "utf8")
+        with (
+            patch.object(loom, "matched", return_value=None),
+            patch.object(loom, "listeners", return_value={(8760, 222)}) as busy,
+            patch.object(loom, "report"),
+            patch.object(loom, "say"),
+        ):
+            with (
+                patch.object(loom.time, "monotonic", side_effect=[0, 7]),
+                self.assertRaisesRegex(RuntimeError, "仍有监听端口"),
+            ):
+                loom.stop(state)
+            self.assertTrue(loom.STATE.exists())
+            busy.return_value = set()
+            loom.stop({**state, "owner": [3, 3]})
+            self.assertTrue(loom.STATE.exists())
+            loom.stop(state)
+            self.assertFalse(loom.STATE.exists())
+
+    def test_stop_signal_removed_even_when_shutdown_fails(self):
+        name = "loom-gateway"
+        stop = self.run_dir / f"{name}.stop"
+        spec = {name: {"command": [str(loom.EXE[name])]}}
+        (self.run_dir / "commands.json").write_text(json.dumps(spec), "utf8")
+
+        def fail_shutdown(*_):
+            stop.touch()
+            raise OSError("shutdown")
+
+        with (
+            patch.dict(service.os.environ),
+            patch.object(service, "isolate"),
+            patch.object(service.signal, "signal"),
+            patch.object(service.sys, "stdout", Mock()),
+            patch.object(service.sys, "stderr", Mock()),
+            patch.object(service.sp, "Popen"),
+            patch.object(service.threading, "Thread"),
+            patch.object(service, "shutdown", side_effect=fail_shutdown),
+            self.assertRaisesRegex(OSError, "shutdown"),
+        ):
+            service.run(name)
+        self.assertFalse(stop.exists())
+
+
 class ProbeTests(unittest.TestCase):
     def test_snapshot_retries_only_transport_failures(self):
         for error in (TimeoutError(), ConnectionResetError()):
@@ -306,8 +634,8 @@ class ProbeTests(unittest.TestCase):
                 pass
 
             def do_GET(self):
-                self.server.path = self.path
-                status, placeholder, data = self.server.reply
+                self.server.paths.append(self.path)
+                status, placeholder, data = self.server.replies[self.path]
                 self.send_response(status)
                 if placeholder:
                     self.send_header("x-loom-frame-placeholder", placeholder)
@@ -320,23 +648,30 @@ class ProbeTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                for status, flag, body, expected in (
-                    (200, None, b"frame", 0),
-                    (200, "0", b"frame", 0),
-                    (200, "1", b"\xff\xd8", 1),
-                    (200, None, b"", 1),
-                    (206, None, b"partial", 1),
-                    (302, None, b"redirect", 1),
-                    (503, None, b"error", 1),
-                ):
-                    with self.subTest(status=status, flag=flag, body=body):
-                        server.reply = (status, flag, body)
-                        result = subprocess.run(
-                            [sys.executable, "-B", "-S", probe.__file__, str(server.server_port)],
-                            check=False, capture_output=True, timeout=5,
-                        )
-                        self.assertEqual(result.returncode, expected, result.stderr)
-                        self.assertEqual(server.path, "/api/cameras/sentry/snapshot.jpg")
+                paths = [f"/api/cameras/{camera}/snapshot.jpg" for camera in ("sentry", "hand")]
+                for path in paths:
+                    for status, flag, body, expected in (
+                        (200, None, b"frame", 0),
+                        (200, "0", b"frame", 0),
+                        (200, "1", b"\xff\xd8", 1),
+                        (200, None, b"", 1),
+                        (206, None, b"partial", 1),
+                        (302, None, b"redirect", 1),
+                        (503, None, b"error", 1),
+                    ):
+                        with self.subTest(path=path, status=status, flag=flag, body=body):
+                            server.paths = []
+                            server.replies = dict.fromkeys(paths, (200, None, b"ok"))
+                            server.replies[path] = (status, flag, body)
+                            result = subprocess.run(
+                                [sys.executable, "-B", "-S", probe.__file__, str(server.server_port)],
+                                check=False, capture_output=True, timeout=5,
+                            )
+                            self.assertEqual(result.returncode, expected, result.stderr)
+                            self.assertEqual(server.paths, paths[:1] if expected and path == paths[0] else paths)
+                            if not expected:
+                                self.assertIn(b"sentry#", result.stdout)
+                                self.assertIn(b"hand#", result.stdout)
             finally:
                 server.shutdown()
                 thread.join()
