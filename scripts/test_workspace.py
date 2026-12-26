@@ -598,6 +598,149 @@ class WorkspaceTests(unittest.TestCase):
             service.run(name)
         self.assertFalse(stop.exists())
 
+    def test_browser_disables_native_occlusion_once_in_headless_and_headed(self):
+        required = (
+            "--disable-background-mode",
+            "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
+        )
+        for browser_mode in ("headless", "headed"):
+            with self.subTest(browser_mode=browser_mode):
+                self.graph("infra", False, LOOM_VIRTUAL_BROWSER=browser_mode)
+                browser = json.loads((self.run_dir / "commands.json").read_text("utf8"))[config.SIMULATOR]["browser"]
+                for flag in required:
+                    self.assertIn(flag, browser)
+                feature_flags = [arg for arg in browser if arg.startswith("--disable-features")]
+                self.assertEqual(len(feature_flags), 1)
+                if browser_mode == "headless":
+                    self.assertIn("--headless=new", browser)
+                else:
+                    self.assertNotIn("--headless=new", browser)
+
+    def test_shutdown_terminates_headless_browser_and_run_closes_stdout(self):
+        self.assertEqual(service.close_windows(0), 0)
+        child = Mock()
+        child.poll.return_value = 0
+        browser = Mock(pid=4321)
+        browser.poll.return_value = None
+        with patch.object(service, "close_windows", return_value=0), patch.object(service, "wait_exit") as wait_exit:
+            service.shutdown(child, browser)
+            browser.terminate.assert_called_once_with()
+            wait_exit.assert_called_once()
+        browser.reset_mock()
+        with patch.object(service, "close_windows", return_value=1), patch.object(service, "wait_exit") as wait_exit:
+            service.shutdown(child, browser)
+            browser.terminate.assert_not_called()
+            wait_exit.assert_called_once()
+
+        name = "loom-gateway"
+        stop = self.run_dir / f"{name}.stop"
+        spec = {name: {"command": [str(loom.EXE[name])]}}
+        (self.run_dir / "commands.json").write_text(json.dumps(spec), "utf8")
+        proc = Mock(returncode=0)
+        proc.poll.return_value = 0
+        proc.stdout.close.side_effect = OSError("broken pipe")
+        with (
+            patch.dict(service.os.environ),
+            patch.object(service, "isolate"),
+            patch.object(service.signal, "signal"),
+            patch.object(service.sys, "stdout", Mock()),
+            patch.object(service.sys, "stderr", Mock()),
+            patch.object(service.sp, "Popen", return_value=proc),
+            patch.object(service.threading, "Thread"),
+            patch.object(service, "shutdown"),
+        ):
+            self.assertEqual(service.run(name), 1)
+        proc.stdout.close.assert_called_once_with()
+        self.assertFalse(stop.exists())
+
+    def test_corrupted_session_and_missing_env_handled_cleanly(self):
+        self.env_file.unlink()
+        with self.assertRaisesRegex(FileNotFoundError, r"loom\.ps1.*\.env\.example"):
+            config.settings()
+
+        with patch.object(loom, "say") as say:
+            self.assertIsNone(loom.current())
+            say.assert_not_called()
+            for raw in (
+                "{",
+                "not-json",
+                "[]",
+                "null",
+                "{}",
+                json.dumps({"pc": [1, 1]}),
+                json.dumps({"env": {}, "names": [], "pc": [1, 1]}),
+            ):
+                with self.subTest(raw=raw):
+                    say.reset_mock()
+                    loom.STATE.write_text(raw, "utf8")
+                    self.assertIsNone(loom.current())
+                    say.assert_called_once()
+                    self.assertEqual(say.call_args.args[1], 33)
+
+    def test_check_fails_fast_on_negative_exit_code(self):
+        env = config.settings()
+        state = {"names": [config.SIMULATOR], "env": env}
+        with patch.object(loom, "processes") as processes:
+            processes.return_value = {config.SIMULATOR: {"is_running": False, "exit_code": -1073741819}}
+            with self.assertRaisesRegex(RuntimeError, r"-1073741819"):
+                loom.check(state)
+            processes.return_value = {config.SIMULATOR: {"is_running": False, "exit_code": 0}}
+            self.assertFalse(loom.check(state))
+
+    def test_matched_and_clean_normalize_drive_case_and_slashes(self):
+        def mangle(path):
+            text = str(path).replace("\\", "/")
+            if len(text) >= 2 and text[1] == ":":
+                text = (text[0].lower() if text[0].isupper() else text[0].upper()) + text[1:]
+            return text
+
+        proc = Mock(pid=101)
+        proc.create_time.return_value = 1.0
+        proc.cmdline.return_value = [
+            "process-compose.exe", "up", "-f", mangle(self.run_dir / "stack.yaml"),
+        ]
+        with patch.object(loom.psutil, "Process", return_value=proc):
+            self.assertIs(loom.matched([101, 1.0], str(self.run_dir / "stack.yaml")), proc)
+        proc.cmdline.return_value = ["python.exe", mangle(Path(loom.__file__).resolve())]
+        with patch.object(loom.psutil, "Process", return_value=proc):
+            self.assertIs(loom.matched([101, 1.0], str(Path(loom.__file__).resolve())), proc)
+
+        env = config.settings()
+        orphan_pc = Mock(pid=1, info={"name": "process-compose.exe"})
+        orphan_pc.cmdline.return_value = [
+            "process-compose.exe", "up", "-f", mangle(self.run_dir / "stack.yaml"), "--disable-dotenv",
+        ]
+        orphan_gw = Mock(pid=2)
+        orphan_gw.name.return_value = "loom-gateway.exe"
+        orphan_gw.cmdline.return_value = [
+            mangle(loom.EXE["loom-gateway"]), "serve", "--config", mangle(self.run_dir / "loom-gateway.yaml"),
+        ]
+        orphan_sim = Mock(pid=3)
+        orphan_sim.name.return_value = "python.exe"
+        orphan_sim.cmdline.return_value = [
+            "python.exe", "-B", mangle(loom.VIRTUAL_SERVER), mangle(self.run_dir / f"{config.SIMULATOR}.yaml"),
+        ]
+        by_pid = {2: orphan_gw, 3: orphan_sim}
+        conns = [
+            Mock(status="LISTEN", laddr=Mock(port=8760), pid=2),
+            Mock(status="LISTEN", laddr=Mock(port=8770), pid=3),
+        ]
+        with (
+            patch.object(loom, "current", return_value=None),
+            patch.object(loom.psutil, "process_iter", return_value=[orphan_pc]),
+            patch.object(loom.psutil, "net_connections", side_effect=[conns, []]),
+            patch.object(loom.psutil, "Process", side_effect=lambda pid: by_pid[pid]),
+            patch.object(loom, "say"),
+        ):
+            loom.clean(env)
+        for orphan in (orphan_pc, orphan_gw, orphan_sim):
+            orphan.kill.assert_called_once()
+            orphan.wait.assert_called_once_with(5)
+
 
 class ProbeTests(unittest.TestCase):
     def test_snapshot_retries_only_transport_failures(self):

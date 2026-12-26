@@ -120,19 +120,23 @@ def close_windows(pid):
     user.GetClassNameW.restype = ct.c_int
     user.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
     user.PostMessageW.restype = wt.BOOL
+    closed = 0
 
     @enum_proc
     def close(hwnd, _):
+        nonlocal closed
         owner = wt.DWORD()
         user.GetWindowThreadProcessId(hwnd, ct.byref(owner))
         if owner.value != pid:
             return True
         window_class = ct.create_unicode_buffer(64)
         user.GetClassNameW(hwnd, window_class, len(window_class))
-        if window_class.value == "Chrome_WidgetWin_1":
-            user.PostMessageW(hwnd, 0x10, 0, 0)
+        if window_class.value == "Chrome_WidgetWin_1" and user.PostMessageW(hwnd, 0x10, 0, 0):
+            closed += 1
         return True
+
     user.EnumWindows(close, 0)
+    return closed
 
 
 def wait_exit(proc, timeout):
@@ -153,7 +157,11 @@ def shutdown(child, browser):
             child.terminate()
         wait_exit(child, 9 if browser else 4)
     if browser and browser.poll() is None:
-        close_windows(browser.pid)
+        if close_windows(browser.pid) == 0:
+            try:
+                browser.terminate()
+            except OSError:
+                pass
         wait_exit(browser, max(0, deadline - time.monotonic()))
 
 
@@ -207,6 +215,11 @@ def run(name):
             shutdown(child, browser)
             reader.join(timeout=1)
         finally:
+            if child.stdout is not None:
+                try:
+                    child.stdout.close()
+                except OSError:
+                    pass
             stop.unlink(missing_ok=True)
 
 

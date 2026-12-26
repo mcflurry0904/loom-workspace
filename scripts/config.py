@@ -70,7 +70,14 @@ def resolve_path(value, src_dir, config_dir, repo_dir):
 def settings():
     env = {}
     lines = {}
-    for number, line in enumerate((ROOT / ".env").read_text("utf-8-sig").splitlines(), 1):
+    env_file = ROOT / ".env"
+    try:
+        raw_lines = env_file.read_text("utf-8-sig").splitlines()
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"缺少配置文件 {env_file}，请直接运行 .\\loom.ps1，或先将 .env.example 复制为 .env"
+        ) from None
+    for number, line in enumerate(raw_lines, 1):
         line = line.split("#")[0].strip()
         if not line:
             continue
@@ -216,6 +223,7 @@ def render(env, mode, serve, run_dir=None):
             "--disable-background-mode", "--disable-background-networking",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
             f"--user-data-dir={target / 'chrome-profile'}",
             env["LOOM_VIRTUAL_URL"] + "/"]
         if arena:

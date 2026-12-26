@@ -173,10 +173,15 @@ def identity(proc):
     return [proc.pid, proc.create_time()]
 
 
+def norm_path(value):
+    return os.path.normcase(os.path.abspath(value)) if value else ""
+
+
 def matched(record, marker):
+    target = norm_path(marker)
     try:
         proc = psutil.Process(record[0])
-        if identity(proc) == record and marker in proc.cmdline():
+        if identity(proc) == record and any(norm_path(arg) == target for arg in proc.cmdline()):
             return proc
     except psutil.Error:
         pass
@@ -189,11 +194,22 @@ def service_name(name):
 def current():
     try:
         state = json.loads(STATE.read_text("utf8"))
+        if not isinstance(state, dict):
+            raise TypeError("session root must be an object")
+        if not isinstance(state["env"], dict) or not isinstance(state["names"], list):
+            raise TypeError("invalid session fields")
+        if (matched(state["pc"], RUN / "stack.yaml")
+                or matched(state["owner"], Path(__file__).resolve())):
+            state["names"] = [
+                service_name(name) for name in state["names"]
+                if isinstance(name, str) and service_name(name) in KEYS
+            ]
+            return state
     except FileNotFoundError:
         return None
-    if matched(state["pc"], str(RUN / "stack.yaml")) or matched(state["owner"], str(Path(__file__).resolve())):
-        state["names"] = [service_name(name) for name in state["names"] if service_name(name) in KEYS]
-        return state
+    except (json.JSONDecodeError, KeyError, TypeError, IndexError):
+        say("忽略损坏的会话文件 .runtime/session.json，按未运行处理", 33)
+        return None
 
 
 def processes(env):
@@ -225,7 +241,7 @@ def check(state, display=False, *, show_ready=False):
     if not display:
         # Wait for all scheduler probes before downloading camera frames.
         for name, row in services:
-            if not row.get("is_running") and row.get("exit_code", 0) > 0:
+            if not row.get("is_running") and row.get("exit_code", 0) != 0:
                 raise RuntimeError(f"{name} 已退出，退出码 {row['exit_code']}，请查看 .runtime/stack.log")
         if any(not row.get("is_running") or row.get("is_ready") != "Ready" for _, row in services):
             return False
@@ -302,6 +318,8 @@ def clear_session(state):
             STATE.unlink(missing_ok=True)
     except FileNotFoundError:
         pass
+    except (json.JSONDecodeError, KeyError, TypeError):
+        STATE.unlink(missing_ok=True)
 
 
 def stop(state):
@@ -344,6 +362,8 @@ def clean(env):
     # is relative or inaccessible. Only a dead owner leaves an orphan.
     if state and psutil.pid_exists(state["owner"][0]):
         raise RuntimeError("编排仍在运行，请先 down")
+    stack_file = norm_path(RUN / "stack.yaml")
+    virtual_server = norm_path(VIRTUAL_SERVER)
     # An orphan can survive before its HTTP port opens or after it closes.
     for proc in psutil.process_iter(["name"]):
         try:
@@ -352,8 +372,8 @@ def clean(env):
             args = proc.cmdline()
             if args[1:2] != ["up"] or "--dry-run" in args:
                 continue
-            stack_files = [Path(value) for flag, value in pairwise(args) if flag in ("-f", "--config")]
-            if stack_files == [RUN / "stack.yaml"]:
+            stack_files = [norm_path(value) for flag, value in pairwise(args) if flag in ("-f", "--config")]
+            if stack_files == [stack_file]:
                 say(f"清理 process-compose PID {proc.pid}", 33)
                 proc.kill()
                 proc.wait(5)
@@ -363,17 +383,20 @@ def clean(env):
         try:
             proc = psutil.Process(pid)
             args = proc.cmdline()
+            if len(args) < 3:
+                continue
+            norm_args = [norm_path(arg) for arg in args]
             for name, exe in EXE.items():
                 allowed = {int(env[KEYS[name] + "_PORT"])}
-                configs = {str(RUN / (name + ".yaml"))}
+                configs = {norm_path(RUN / (name + ".yaml"))}
                 if name == SIMULATOR:
                     allowed.add(int(env["LOOM_GRBL_PORT"]))
-                    configs.add(str(RUN / f"{LEGACY_SIMULATOR}.yaml"))
-                service_cmd = str(exe) in args and args[-3:-1] == ["serve", "--config"]
-                if name == SIMULATOR and args[-3:-1] == ["-B", str(VIRTUAL_SERVER)]:
+                    configs.add(norm_path(RUN / f"{LEGACY_SIMULATOR}.yaml"))
+                service_cmd = norm_path(exe) in norm_args and args[-3:-1] == ["serve", "--config"]
+                if name == SIMULATOR and args[-3] == "-B" and norm_args[-2] == virtual_server:
                     service_cmd = True
                 if (port in allowed and service_cmd
-                        and args[-1] in configs
+                        and norm_args[-1] in configs
                         and proc.name().lower() in (exe.name.lower(), "python.exe")):
                     say(f"清理 {name} PID {pid}", 33)
                     proc.kill()
