@@ -129,7 +129,7 @@ def check_manifest(directory):
 
 def doctor(env, mode):
     paths = required_files(mode)
-    paths.extend([REPOS / "loom-motion", REPOS / "loom-gateway"])
+    paths.append(REPOS / "loom-gateway")
     if mode != "core":
         rack_file = SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena") else "virtual_rack.yaml")
         paths.extend([rack_file, SIM / "config/device_profiles.yaml", SIM / "frontend/dist/index.html"])

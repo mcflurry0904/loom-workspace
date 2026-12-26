@@ -511,8 +511,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_doctor_checks_only_selected_services_and_ports(self):
         env = config.settings()
         env["LOOM_SERIAL_DEVICE"] = "COM3"
-        for repo in ("loom-motion", "loom-gateway"):
-            (self.root / repo).mkdir()
+        (self.root / "loom-gateway").mkdir()
         common = {"LOOM_COMPOSE", "LOOM_GATEWAY"}
         virtual = common | {"LOOM_VIRTUAL", "LOOM_GRBL"}
         with (
