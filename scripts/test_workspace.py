@@ -169,20 +169,103 @@ class WorkspaceTests(unittest.TestCase):
         env = config.settings()
         with patch.object(loom.os, "startfile") as browser, patch.object(loom, "say"):
             loom.show_web({"names": ["loom-arena"], "env": env}, web=True)
-            browser.assert_called_once_with(env["LOOM_ARENA_URL"] + "/cloth/")
+            browser.assert_called_once_with(env["LOOM_ARENA_URL"] + "/")
             browser.reset_mock()
             loom.show_web({"names": ["weaver"], "env": env}, web=True)
             browser.assert_called_once_with(env["WEAVER_API_URL"] + "/")
+            browser.reset_mock()
+            # exam: both consoles, exam room last so it ends up in front.
+            loom.show_web({"names": [config.SIMULATOR, "loom-gateway", "weaver", "loom-arena"], "env": env}, web=True)
+            self.assertEqual(browser.call_args_list,
+                             [call(env["WEAVER_API_URL"] + "/"), call(env["LOOM_ARENA_URL"] + "/")])
+            browser.reset_mock()
+            loom.show_web({"names": [config.SIMULATOR, "loom-gateway"], "env": env}, web=True)
+            browser.assert_not_called()
+
+    def test_web_hints_match_mode(self):
+        env = config.settings()
+        with patch.object(loom, "say") as say:
+            loom.show_web({"names": ["weaver", "loom-arena"], "env": env})
+            lines = [c.args[0] for c in say.call_args_list]
+            self.assertIn(loom.EXAM_TIP, lines)
+            self.assertNotIn(loom.PROBE_TIP, lines)
+            self.assertTrue(any("LOOM_ARENA_HOST=0.0.0.0" in line for line in lines))
+            say.reset_mock()
+            loom.show_web({"names": ["loom-arena"], "env": env})
+            lines = [c.args[0] for c in say.call_args_list]
+            self.assertEqual(lines[0], f"考场控制台  {env['LOOM_ARENA_URL']}/")
+            self.assertIn(loom.PROBE_TIP, lines)
+            self.assertFalse(any("/cloth/" in line for line in lines))
+
+    def test_exam_mode_runs_weaver_with_readonly_arena(self):
+        services = self.graph("exam", True)
+        self.assertEqual(list(services), [config.SIMULATOR, "loom-gateway", "weaver", "loom-arena"])
+        self.assertIn("--matrix", services[config.SIMULATOR]["entrypoint"])
+        self.assertEqual(services["loom-arena"]["depends_on"], {"loom-gateway": {"condition": "process_healthy"}})
+        self.assertEqual(services["loom-arena"]["namespace"], "app")
+        self.assertIn("weaver.stop", services["weaver"]["shutdown"]["command"])
+        self.assertEqual(services["weaver"]["readiness_probe"]["http_get"]["port"], 8790)
+        self.assertNotIn("&id", (self.run_dir / "stack.yaml").read_text("utf8"))
+        env = config.settings()
+        arena = config.read(self.run_dir / "loom-arena.yaml")
+        # The exam room must never be able to reach the gateway Weaver is driving.
+        self.assertNotIn(env["LOOM_GATEWAY_PORT"], json.dumps(arena))
+        self.assertEqual(arena["gateway"]["base_url"], env["LOOM_ARENA_URL"] + config.READONLY_GATEWAY)
+        self.assertEqual(arena["probe"]["mode"], "sim_local")
+        self.assertEqual(arena["arena"], {"host": "127.0.0.1", "port": 8791})
+        self.assertEqual(arena["virtual_stage"]["ws_base_url"], "ws://127.0.0.1:8770")
+        self.assertEqual(len(arena["probe"]["slots"]), 8)
+        weaver = config.read(self.run_dir / "weaver.yaml")
+        self.assertEqual(weaver["gateway_url"], env["LOOM_GATEWAY_URL"])
+        for svc in ("weaver", "loom-arena"):
+            loom.validate_service(svc, self.run_dir / f"{svc}.yaml")
+
+    def test_port_report_flags_standalone_exam_room(self):
+        denied = Mock()
+        denied.name.return_value = "elevated.exe"
+        denied.cmdline.side_effect = loom.psutil.AccessDenied(pid=3)
+        procs = {
+            1: Mock(**{"name.return_value": "python.exe", "cmdline.return_value": [
+                "python.exe", "C:/repo/loom-arena/.venv/Scripts/loom-arena.exe", "serve", "--open"]}),
+            2: Mock(**{"name.return_value": "loom-arena.exe", "cmdline.return_value": [
+                "loom-arena.exe", "serve", "--config", str(self.run_dir / "loom-arena.yaml")]}),
+            3: denied,
+        }
+        with patch.object(loom.psutil, "Process", side_effect=procs.__getitem__), patch.object(loom, "say") as say:
+            loom.report({(8791, 2)})
+            self.assertEqual(say.call_count, 1)
+            say.reset_mock()
+            loom.report({(8791, 1)})
+            self.assertEqual(say.call_count, 2)
+            self.assertIn("-Mode exam", say.call_args.args[0])
+            say.reset_mock()
+            loom.report({(8791, 3)})
+            self.assertEqual(say.call_count, 1)
+            self.assertIn("elevated.exe", say.call_args.args[0])
+            self.assertNotIn("unknown", say.call_args.args[0])
+
+    def test_exam_mode_needs_weaver_serve(self):
+        env = config.settings()
+        with patch.object(loom, "has_serve", return_value=False), patch.object(loom, "say"):
+            with self.assertRaisesRegex(RuntimeError, "-Mode arena"):
+                loom.select_services(env, "exam")
+            self.assertEqual(loom.select_services(env, "dev"), ("infra", False))
+        with patch.object(loom, "has_serve", return_value=True):
+            self.assertEqual(loom.select_services(env, "exam"), ("exam", True))
+        self.assertIn(loom.EXE["weaver"], loom.required_files("exam"))
+        self.assertIn(loom.EXE["loom-arena"], loom.required_files("exam"))
+        self.assertEqual(loom.URL_PATHS["loom-arena"], "/")
 
     def test_probe_requires_ready_arena(self):
         with patch.object(loom.sp, "run") as run, patch.object(loom, "check") as check:
-            for state in (
-                None,
-                {"names": ["weaver"]},
-                {"names": ["loom-arena", "weaver"]},
+            for state, hint in (
+                (None, "-Mode arena"),
+                ({"names": ["weaver"]}, "旁路录制"),
+                ({"names": ["loom-arena", "weaver"]}, "旁路录制"),
             ):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, hint):
                     loom.probe(state, [])
+            check.assert_not_called()
             state = {"names": ["loom-arena"]}
             check.return_value = False
             with self.assertRaises(RuntimeError):
@@ -338,6 +421,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(loom.parse_args(["up", "infra", "--detached"]).detached)
         self.assertTrue(loom.parse_args(["status", "--web"]).web)
         self.assertEqual(loom.parse_args(["probe", "--baseline=run_1"]).baseline, "run_1")
+        self.assertEqual(loom.parse_args(["up", "exam", "--web", "--ui"]).mode, "exam")
+        self.assertEqual(loom.parse_args(["doctor", "exam"]).mode, "exam")
 
     def test_up_locks_byte_zero_and_releases_before_foreground_wait(self):
         lock = self.run_dir / "lock"
@@ -452,13 +537,15 @@ class WorkspaceTests(unittest.TestCase):
             sock.connect.assert_called_once_with(("10.255.255.255", 1))
             sock.send.assert_not_called()
             sock.sendto.assert_not_called()
-            say.assert_called_with("手机局域网访问  http://192.168.1.40:18791/cloth/", 36)
+            say.assert_called_with(
+                "手机局域网访问  http://192.168.1.40:18791/cloth/  （考场「录真人标准卷」里也能直接扫码）", 36)
             browser.assert_not_called()
             sock.connect.side_effect = OSError()
             say.reset_mock()
             loom.show_web(arena, web=True)
-            say.assert_called_once()
-            browser.assert_called_once_with("http://127.0.0.1:18791/cloth/")
+            self.assertIn("没找到局域网地址", say.call_args.args[0])
+            self.assertFalse(any("/cloth/" in c.args[0] for c in say.call_args_list))
+            browser.assert_called_once_with("http://127.0.0.1:18791/")
 
     def test_clean_only_targets_owned_processes_and_managed_ports(self):
         env = config.settings()
@@ -526,6 +613,7 @@ class WorkspaceTests(unittest.TestCase):
             for mode, expected in (
                 ("infra", virtual), ("dev", virtual | {"WEAVER_API"}),
                 ("core", common | {"WEAVER_API"}), ("arena", virtual | {"LOOM_ARENA"}),
+                ("exam", virtual | {"WEAVER_API", "LOOM_ARENA"}),
             ):
                 with self.subTest(mode=mode):
                     serve.reset_mock()

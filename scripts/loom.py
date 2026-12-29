@@ -46,8 +46,12 @@ URL_PATHS = {
     SIMULATOR: "/",
     "loom-gateway": "/health",
     "weaver": "/",
-    "loom-arena": "/cloth/",
+    "loom-arena": "/",
 }
+MODES = ("dev", "infra", "core", "arena", "exam")
+ARENA_MODE = ".\\loom.ps1 up -Mode arena -Web"
+EXAM_TIP = "给 Weaver 体检  考场里点「给机器考试」→「旁路录制」。考场只看不碰，网关归 Weaver 用"
+PROBE_TIP = "跑内置压测  考场里点「给机器考试」→「虚拟机柜探针」，或执行 .\\loom.ps1 probe"
 
 
 def say(message, color=32):
@@ -61,12 +65,23 @@ def listeners(env, keys=MANAGED):
 
 
 def report(busy):
+    hint = None
     for port, pid in sorted(busy):
+        name = "unknown"
         try:
-            name = psutil.Process(pid).name()
+            proc = psutil.Process(pid)
+            name = proc.name()
+            args = [str(arg).lower() for arg in proc.cmdline()]
+            # 双击「打开考场.cmd」开的独立考场不带 --config/-c，且会直连 8760 网关。
+            has_cfg = any(arg in ("--config", "-c") or arg.startswith(("--config=", "-c=")) for arg in args)
+            if any(arg.endswith(("loom-arena.exe", "loom-arena")) for arg in args) and not has_cfg:
+                hint = port
         except psutil.Error:
-            name = "unknown"
+            pass
         say(f"{port}  {name}  PID {pid}", 33)
+    if hint:
+        say(f"{hint} 被单独打开的考场占着（它会直连网关，容易跟 Weaver 抢控制权）。"
+            "关掉那个考场窗口后用 .\\loom.ps1 up -Mode exam -Web，考场会跟着工作区一起安全开关", 33)
 
 
 def validate_service(name, path):
@@ -98,9 +113,9 @@ def required_files(mode):
     if mode != "core":
         names.append(SIMULATOR)
         paths.extend([CHROME, VIRTUAL_SERVER])
-    if mode in ("dev", "core"):
+    if mode in ("dev", "core", "exam"):
         names.append("weaver")
-    elif mode == "arena":
+    if mode in ("arena", "exam"):
         names.append("loom-arena")
     for name in names:
         paths.append(EXE[name])
@@ -112,7 +127,9 @@ def required_files(mode):
 def select_services(env, mode):
     if mode == "core" and not env.get("LOOM_SERIAL_DEVICE"):
         raise ValueError("真机模式请在 .env 填写 LOOM_SERIAL_DEVICE，例如 COM3")
-    serve = mode in ("dev", "core") and has_serve()
+    serve = mode in ("dev", "core", "exam") and has_serve()
+    if mode == "exam" and not serve:
+        raise RuntimeError(f"当前 Weaver 没有 serve 命令，没法边干活边考试。只想开考场请用 {ARENA_MODE}")
     if mode in ("dev", "core") and not serve:
         say("当前 CLI 无 weaver serve，跳过 Weaver", 33)
         if mode == "dev":
@@ -131,9 +148,9 @@ def doctor(env, mode):
     paths = required_files(mode)
     paths.append(REPOS / "loom-gateway")
     if mode != "core":
-        rack_file = SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena") else "virtual_rack.yaml")
+        rack_file = SIM / "config" / ("virtual_rack.yaml" if mode == "infra" else "presets/matrix_8.yaml")
         paths.extend([rack_file, SIM / "config/device_profiles.yaml", SIM / "frontend/dist/index.html"])
-    if mode == "arena":
+    if mode in ("arena", "exam"):
         paths.extend([ARENA / "config/arena.yaml", ARENA / "config/probes/naive_round_robin.yaml"])
     optional = REPOS / "loom-eval/.venv/Scripts/loom-eval.exe"
     if not optional.is_file():
@@ -279,22 +296,28 @@ def lan_ipv4():
 
 
 def show_web(state, web=False):
-    if "loom-arena" in state["names"]:
-        title, app = "Arena 录制页", "loom-arena"
-    elif "weaver" in state["names"]:
-        title, app = "Weaver 控制台", "weaver"
-    else:
-        return
-    env = state["env"]
-    url = service_url(app, env)
-    say(f"{title}  {url}", 36)
-    if app == "loom-arena" and env.get("LOOM_ARENA_HOST") == "0.0.0.0" and (address := lan_ipv4()):
-        say(f"手机局域网访问  http://{address}:{env['LOOM_ARENA_PORT']}/cloth/", 36)
+    names, env = state["names"], state["env"]
+    # 考场放最后打开，浏览器停在考场首页。
+    pages = [(title, app) for title, app in (("Weaver 控制台", "weaver"), ("考场控制台", "loom-arena"))
+             if app in names]
+    for title, app in pages:
+        say(f"{title}  {service_url(app, env)}", 36)
+    if "loom-arena" in names:
+        say(EXAM_TIP if "weaver" in names else PROBE_TIP, 36)
+        if env.get("LOOM_ARENA_HOST") != "0.0.0.0":
+            say("想用手机录真人标准卷  在 .env 里设 LOOM_ARENA_HOST=0.0.0.0，down 后重新 up", 33)
+        elif address := lan_ipv4():
+            say(f"手机局域网访问  http://{address}:{env['LOOM_ARENA_PORT']}/cloth/"
+                "  （考场「录真人标准卷」里也能直接扫码）", 36)
+        else:
+            say("没找到局域网地址，请确认电脑连着 Wi-Fi 或网线", 33)
     if web:
-        try:
-            os.startfile(url)
-        except OSError:
-            say("浏览器打开失败，请手动访问上面的网址", 33)
+        for _, app in pages:
+            try:
+                os.startfile(service_url(app, env))
+            except OSError:
+                say("浏览器打开失败，请手动访问上面的网址", 33)
+                break
 
 
 def keys(names):
@@ -302,10 +325,16 @@ def keys(names):
 
 
 def probe(state, options):
-    if not state or "loom-arena" not in state["names"] or "weaver" in state["names"]:
-        raise RuntimeError("需要独立的 arena 模式。请先执行 .\\loom.ps1 up -Mode arena -Detached")
+    names = state["names"] if state else []
+    if "weaver" in names:
+        # 两个调度器同时往 :8760 发动作会互相打断（网关回 409），这里直接拦下。
+        raise RuntimeError("Weaver 正在用网关干活，内置压测会跟它抢控制权。"
+                           "给 Weaver 体检请在考场网页点「给机器考试」→「旁路录制」；"
+                           f"非要跑内置压测，先 .\\loom.ps1 down 再 {ARENA_MODE}")
+    if "loom-arena" not in names:
+        raise RuntimeError(f"考场还没开。请先执行 {ARENA_MODE}")
     if not check(state):
-        raise RuntimeError("Arena 服务未就绪，请检查 status")
+        raise RuntimeError("考场还没准备好，请先看 .\\loom.ps1 status")
     args = [EXE["loom-arena"], "probe", "--config", RUN / "loom-arena.yaml", *options]
     sys.exit(sp.run(args, cwd=ARENA, check=False).returncode)
 
@@ -460,7 +489,7 @@ def startup_lock():
 
 def prepare(env, mode, ui, web):
     if current():
-        raise RuntimeError("已启动，请查看 status 或执行 down")
+        raise RuntimeError("已启动，换模式请先执行 .\\loom.ps1 down，查看状态用 .\\loom.ps1 status")
     missing = [str(path) for path in required_files(mode) if not path.is_file()]
     if missing:
         raise RuntimeError("缺少 " + "、".join(missing) + "，请先运行 .\\loom.ps1 doctor")
@@ -468,11 +497,11 @@ def prepare(env, mode, ui, web):
     if ui:
         env["LOOM_VIRTUAL_BROWSER"] = "headed"
     if web and mode == "infra":
-        raise ValueError("infra 模式不启动 Weaver，请使用 dev 模式打开控制台")
+        raise ValueError("infra 模式只开 3D 和网关，没有网页控制台，请改用 dev / exam / arena")
     names = render(env, mode, serve)
     if SIMULATOR in names:
         check_manifest(RUN)
-    if mode == "arena":
+    if mode in ("arena", "exam"):
         validate_service("loom-arena", RUN / "loom-arena.yaml")
     busy = listeners(env, keys(names))
     if busy:
@@ -571,7 +600,7 @@ def parse_args(argv=None):
     doctor_cmd = commands.add_parser("doctor", help="检查依赖和端口")
     up_cmd = commands.add_parser("up", help="启动服务", allow_abbrev=False)
     for cmd in (doctor_cmd, up_cmd):
-        cmd.add_argument("mode", nargs="?", choices=("dev", "infra", "core", "arena"), default="dev")
+        cmd.add_argument("mode", nargs="?", choices=MODES, default="dev")
     up_cmd.add_argument("--ui", action="store_true", help="显示 3D 窗口")
     up_cmd.add_argument("--detached", action="store_true", help="后台运行")
     status = commands.add_parser("status", help="查看状态", allow_abbrev=False)
@@ -579,7 +608,7 @@ def parse_args(argv=None):
         cmd.add_argument("--web", action="store_true", help="打开网页")
     commands.add_parser("down", help="停止服务")
     commands.add_parser("clean-ports", help="清理本工作区残留进程")
-    probe_cmd = commands.add_parser("probe", help="运行 Arena 探针", allow_abbrev=False)
+    probe_cmd = commands.add_parser("probe", help="跑内置压测（只在 arena 模式，考场亲自操作虚拟手机）", allow_abbrev=False)
     probe_cmd.add_argument("--actions-per-slot", type=int)
     probe_cmd.add_argument("--strategy")
     probe_cmd.add_argument("--baseline")

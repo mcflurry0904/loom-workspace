@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import re
@@ -149,8 +150,13 @@ def save(path, obj):
     path.write_text(yaml.safe_dump(obj, allow_unicode=True, sort_keys=False), "utf8")
 
 
-def arena_config(env, rack):
-    return {
+# exam 模式下考场的“网关”指回考场自己的一个空路径：内置压测在发出第一个动作前就会失败，
+# 旁路录制则自动改从 3D 舞台读取手机布局。这样考场永远碰不到 Weaver 正在用的 :8760。
+READONLY_GATEWAY = "/weaver-owns-gateway"
+
+
+def arena_config(env, rack, *, watch=False):
+    cfg = {
         "base_config": str(ARENA / "config/arena.yaml"),
         "arena": {"host": env["LOOM_ARENA_HOST"], "port": int(env["LOOM_ARENA_PORT"])},
         "gateway": {"base_url": env["LOOM_GATEWAY_URL"]},
@@ -164,6 +170,10 @@ def arena_config(env, rack):
             "actions_per_slot": 24,
         },
     }
+    if watch:
+        cfg["gateway"] = {"base_url": env["LOOM_ARENA_URL"] + READONLY_GATEWAY, "rack_id": "readonly"}
+        cfg["probe"]["mode"] = "sim_local"
+    return cfg
 
 
 def render(env, mode, serve, run_dir=None):
@@ -179,7 +189,8 @@ def render(env, mode, serve, run_dir=None):
     commands = {}
     headless = env["LOOM_VIRTUAL_BROWSER"] == "headless"
     arena = mode == "arena"
-    matrix = mode == "dev" and serve
+    exam = mode == "exam"
+    matrix = mode in ("dev", "exam") and serve
 
     def add(name, cfg):
         path = target / (name + ".yaml")
@@ -193,7 +204,7 @@ def render(env, mode, serve, run_dir=None):
     if core:
         del services[SIMULATOR], services["loom-gateway"]["depends_on"]
     else:
-        rack_src = SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena") else "virtual_rack.yaml")
+        rack_src = SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena", "exam") else "virtual_rack.yaml")
         rack = read(rack_src)
         sim_bases = (rack_src.parent, SIM / "config", SIM)
         rack["machine_config"] = str(resolve_path(rack.get("machine_config", "config/machine.yaml"), *sim_bases))
@@ -227,13 +238,21 @@ def render(env, mode, serve, run_dir=None):
             f"--user-data-dir={target / 'chrome-profile'}",
             env["LOOM_VIRTUAL_URL"] + "/"]
         if arena:
-            # Arena replaces Weaver only in the explicit recording mode.
+            # 只开考场（不开 Weaver）：网关空闲，可录标准卷也可跑内置压测。
             app = services.pop("weaver")
             app["entrypoint"][-1] = "loom-arena"
             app["readiness_probe"]["http_get"]["port"] = port("LOOM_ARENA")
             app["shutdown"]["command"] = "echo stop > .runtime/loom-arena.stop"
             services["loom-arena"] = app
             add("loom-arena", arena_config(env, rack))
+        elif exam and serve:
+            # 边干活边考试：考场只旁路读 3D 舞台，不连 8760 网关，与 Weaver 同级启动和关闭。
+            app = copy.deepcopy(services["weaver"])
+            app["entrypoint"][-1] = "loom-arena"
+            app["readiness_probe"]["http_get"]["port"] = port("LOOM_ARENA")
+            app["shutdown"]["command"] = "echo stop > .runtime/loom-arena.stop"
+            services["loom-arena"] = app
+            add("loom-arena", arena_config(env, rack, watch=True))
 
     preset = GW / "config/presets" / ("hardware.yaml" if core else "virtual.yaml")
     gateway = read(preset)
@@ -253,7 +272,7 @@ def render(env, mode, serve, run_dir=None):
             rack["virtual"].update(daemon_base_url=env["LOOM_VIRTUAL_URL"],
                                    grbl_socket_url=f"socket://{HOST}:{port('LOOM_GRBL')}")
     add("loom-gateway", gateway)
-    if serve and mode in ("dev", "core"):
+    if serve and mode in ("dev", "core", "exam"):
         weaver = read(WEAVER / "config" / ("weaver.yaml" if core else "presets/virtual.yaml"))
         weaver.update(gateway_url=env["LOOM_GATEWAY_URL"], artifacts=str((target / "artifacts").resolve()))
         if matrix and headless:

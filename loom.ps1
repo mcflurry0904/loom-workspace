@@ -1,7 +1,7 @@
 ﻿param(
     [Parameter(Mandatory,Position=0)]
     [ValidateSet('doctor','up','status','down','clean-ports','probe')] [string]$Action,
-    [ValidateSet('infra','dev','core','arena')] [string]$Mode,
+    [ValidateSet('infra','dev','core','arena','exam')] [string]$Mode,
     [switch]$UI, [switch]$Detached, [switch]$Web,
     [ValidateRange(1,2147483647)] [int]$ActionsPerSlot,
     [string]$Strategy, [string]$Baseline
