@@ -158,6 +158,14 @@ def settings(*, android=False, android_slot=None, auto_run=False):
                 raise ValueError(f"ANDROID_ADB_SERIAL 与 {ports[port]} 端口重复 {port}")
     if env.setdefault("LOOM_VIRTUAL_BROWSER", "headless") not in ("headless", "headed"):
         raise ValueError("LOOM_VIRTUAL_BROWSER = headless / headed")
+    if (fps_raw := env.get("LOOM_VIRTUAL_CAMERA_FPS", "").strip()):
+        try:
+            fps_val = int(fps_raw)
+            if not 1 <= fps_val <= 60:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"LOOM_VIRTUAL_CAMERA_FPS 应为 1 到 60 的整数，当前是 {fps_raw!r}") from None
+        env["LOOM_VIRTUAL_CAMERA_FPS"] = str(fps_val)
     env.setdefault("LOOM_COG_TWIN_DIR", os.environ.get("LOOM_COG_TWIN_DIR", ""))
     if env.get("LOOM_COG_TWIN_DIR", "").strip():
         env["LOOM_COG_TWIN_DIR"] = str(
@@ -293,9 +301,12 @@ def render(env, mode, serve, run_dir=None):
         if matrix:
             # 在渲染器首帧之前准备画面，避免上滑策略落在默认靶纸上。
             services[RENDERER]["entrypoint"].append("--matrix")
+            if "hand" in rack.get("cameras", {}):
+                rack["cameras"]["hand"]["resolution"] = [1920, 1080]
             if headless:
-                rack["cameras"]["sentry"]["fps"] = 2
-                rack["cameras"]["hand"]["fps"] = 4
+                cam_fps = int(env.get("LOOM_VIRTUAL_CAMERA_FPS") or "6")
+                rack["cameras"]["sentry"]["fps"] = cam_fps
+                rack["cameras"]["hand"]["fps"] = cam_fps
         add(SIMULATOR, rack)
         size = "480,320" if matrix else "800,600"
         flags = ["--headless=new", f"--window-size={size}"] if headless else []
