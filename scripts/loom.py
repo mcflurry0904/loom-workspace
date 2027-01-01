@@ -182,9 +182,6 @@ def doctor(env, mode):
         paths.extend([rack_file, SIM / "config/device_profiles.yaml", SIM / "frontend/dist/index.html"])
     if mode in (*WORKSPACE, "arena"):
         paths.extend([ARENA / "config/arena.yaml", ARENA / "config/probes/naive_round_robin.yaml"])
-    optional = REPOS / "loom-eval/.venv/Scripts/loom-eval.exe"
-    if not optional.is_file():
-        say(f"可选工具未安装  {optional}，不影响启动", 33)
     missing = False
     for path in paths:
         ok = path.exists()

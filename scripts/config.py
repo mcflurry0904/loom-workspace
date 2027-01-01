@@ -116,7 +116,7 @@ def settings(*, android=False, android_slot=None, auto_run=False):
         raise ValueError("LOOM_ARENA_HOST = 127.0.0.1 / 0.0.0.0")
     ports = {}
     endpoints = dict.fromkeys(KEYS.values())  # Renderer shares the 3D server.
-    for key in [*endpoints, "LOOM_GRBL", "LOOM_COMPOSE", "LOOM_EVAL", "LOOM_CAMERA"]:
+    for key in [*endpoints, "LOOM_GRBL", "LOOM_COMPOSE", "LOOM_CAMERA"]:
         name = key + "_PORT"
         if name not in env:
             raise ValueError(f".env 缺少端口 {name}")

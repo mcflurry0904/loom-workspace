@@ -1116,8 +1116,8 @@ class WorkspaceTests(unittest.TestCase):
                     say.reset_mock()
                     loom.doctor(env, mode)
                     self.assertEqual(set(listeners.call_args.args[1]), expected)
-                    self.assertTrue(any("loom-eval.exe" in msg.args[0] and msg.args[1] == 33
-                                        for msg in say.call_args_list if len(msg.args) > 1))
+                    self.assertFalse(any("loom-eval" in str(msg.args[0]).lower()
+                                         for msg in say.call_args_list if msg.args))
                     if mode in ("infra", "arena"):
                         serve.assert_not_called()
                         self.assertNotIn(loom.EXE["weaver"], loom.required_files(mode))
