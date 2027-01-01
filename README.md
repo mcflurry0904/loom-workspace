@@ -43,7 +43,14 @@
 | 接实体机架，先在 `.env` 填 `LOOM_SERIAL_DEVICE` | `.\loom.ps1 up -Mode core` |
 | 关完端口还被占，检查本工作区残留 | `.\loom.ps1 clean-ports` |
 
-旧命令里的 `-Mode dev` 和 `-Mode exam` 都会开同一个工作台，日常可以省掉。加 `-Web` 会在后台跑，关网页不会停。想改启动选项，先 `down` 再 `up`。
+旧命令里的 `-Mode dev` 和 `-Mode exam` 都会开同一个工作台，区别在于 **`-Mode exam` 会向 Weaver 注入 `arena_url` 以启用闭环调优**，而 `-Mode dev` 不注入。加 `-Web` 会在后台跑，关网页不会停。想改启动选项，先 `down` 再 `up`。
+
+### 可选环境变量（`.env`）
+
+- `LOOM_VIRTUAL_CAMERA_FPS`：控制无头虚拟相机推流帧率（默认 `6`），仅影响视频流顺滑度，不影响 Weaver 后端采样间隔。
+- `WEAVER_LLM_PROTOCOL` / `WEAVER_LLM_BASE_URL` / `WEAVER_LLM_MODEL` / `WEAVER_LLM_API_KEY_ENV` / `WEAVER_LLM_VISION` / `WEAVER_LLM_TOOLS`：配置厂商无关 LLM 接入。编排脚本只把非敏感字段和密钥环境变量名注入 `.runtime\weaver.yaml`，真实密钥请放在进程环境变量中，绝不写入仓库文件。
+
+开发者或接手的 Agent 请先阅读 [AGENTS.md](AGENTS.md)。
 
 看日志时用 `↑` / `↓` 选服务，`Ctrl+R` 只重启选中的服务，`F4` 切换全屏，`F10` 选 `Yes` 退出并全关。
 
