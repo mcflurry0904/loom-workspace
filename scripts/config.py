@@ -341,6 +341,22 @@ def render(env, mode, serve, run_dir=None):
     add("loom-gateway", gateway)
     if serve and mode in (*WORKSPACE, "core"):
         weaver = read(WEAVER / "config" / ("weaver.yaml" if core else "presets/virtual.yaml"))
+        if not core:
+            base_path = WEAVER / "config/weaver.yaml"
+            if base_path.is_file():
+                base_weaver = read(base_path)
+                if isinstance(base_weaver, dict):
+                    base_llm = base_weaver.get("llm")
+                    cur_llm = weaver.get("llm")
+                    if (
+                        isinstance(base_llm, dict)
+                        and base_llm.get("providers")
+                        and not (isinstance(cur_llm, dict) and cur_llm.get("providers"))
+                    ):
+                        weaver["llm"] = base_llm
+                    base_brain = base_weaver.get("brain")
+                    if isinstance(base_brain, dict) and base_brain and "brain" not in weaver:
+                        weaver["brain"] = base_brain
         weaver.update(gateway_url=env["LOOM_GATEWAY_URL"], artifacts=str((target / "artifacts").resolve()))
         if matrix and headless:
             # 等待新帧的时限与图像本身的有效期分开控制。
@@ -351,14 +367,18 @@ def render(env, mode, serve, run_dir=None):
         weaver.setdefault("storage", {})["path"] = str(db.resolve())
         if mode == "exam" and "loom-arena" in services:
             weaver["arena_url"] = env["LOOM_ARENA_URL"]
-        llm_base = env.get("WEAVER_LLM_BASE_URL", "").strip()
-        llm_model = env.get("WEAVER_LLM_MODEL", "").strip()
+
+        def llm_env(key, default=""):
+            return (env.get(key) or os.environ.get(key) or default).strip()
+
+        llm_base = llm_env("WEAVER_LLM_BASE_URL")
+        llm_model = llm_env("WEAVER_LLM_MODEL")
         if llm_base and llm_model:
-            llm_protocol = env.get("WEAVER_LLM_PROTOCOL", "openai_compatible").strip()
-            key_env_raw = env.get("WEAVER_LLM_API_KEY_ENV", "WEAVER_LLM_API_KEY").strip()
+            llm_protocol = llm_env("WEAVER_LLM_PROTOCOL", "openai_compatible")
+            key_env_raw = llm_env("WEAVER_LLM_API_KEY_ENV", "WEAVER_LLM_API_KEY")
             api_key_env = key_env_raw if key_env_raw and key_env_raw.lower() != "none" else None
-            vision_flag = env.get("WEAVER_LLM_VISION", "0").strip().lower() in ("1", "true")
-            tools_flag = env.get("WEAVER_LLM_TOOLS", "1").strip().lower() in ("1", "true")
+            vision_flag = llm_env("WEAVER_LLM_VISION", "0").lower() in ("1", "true")
+            tools_flag = llm_env("WEAVER_LLM_TOOLS", "1").lower() in ("1", "true")
             # 仅写入非敏感的端点与环境变量名引用，绝不把原始密钥落盘。
             weaver["llm"] = {
                 "providers": {

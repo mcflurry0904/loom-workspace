@@ -1284,6 +1284,62 @@ class WorkspaceTests(unittest.TestCase):
         dev_weaver = config.read(self.run_dir / "weaver.yaml")
         self.assertNotIn("arena_url", dev_weaver)
 
+    def test_dev_mode_inherits_llm_and_brain_and_allows_env_override(self):
+        base_llm = {
+            "providers": {
+                "primary": {
+                    "protocol": "openai_compatible",
+                    "base_url": "https://base.invalid/v1",
+                    "api_key_env": "MY_LLM_KEY",
+                }
+            },
+            "models": {
+                "main": {
+                    "provider": "primary",
+                    "model": "base-model",
+                    "capabilities": {"vision": True, "tools": True, "structured_output": "json_object"},
+                }
+            },
+            "routing": {"router": ["main"], "planner": ["main"], "vision": ["main"]},
+        }
+        base_brain = {"heartbeat_s": 30.0, "max_inspect_rounds": 1}
+        real_read = config.read
+
+        def fake_read(path):
+            data = real_read(path)
+            if Path(path) == config.WEAVER / "config/weaver.yaml":
+                data = dict(data, llm=base_llm, brain=base_brain)
+            elif Path(path) == config.WEAVER / "config/presets/virtual.yaml":
+                data = {k: v for k, v in data.items() if k not in ("llm", "brain")}
+            return data
+
+        with patch.object(config, "read", side_effect=fake_read):
+            self.graph("dev", True)
+        inherited = config.read(self.run_dir / "weaver.yaml")
+        self.assertEqual(inherited["llm"], base_llm)
+        self.assertEqual(inherited["brain"], base_brain)
+
+        with (
+            patch.object(config, "read", side_effect=fake_read),
+            patch.dict(
+                config.os.environ,
+                {
+                    "WEAVER_LLM_BASE_URL": "https://override.invalid/v1",
+                    "WEAVER_LLM_MODEL": "override-model",
+                    "WEAVER_LLM_API_KEY_ENV": "OVERRIDE_KEY",
+                    "WEAVER_LLM_VISION": "1",
+                    "OVERRIDE_KEY": "secret-should-not-be-written",
+                },
+                clear=False,
+            ),
+        ):
+            self.graph("dev", True)
+        overridden = config.read(self.run_dir / "weaver.yaml")
+        self.assertEqual(overridden["llm"]["providers"]["default"]["base_url"], "https://override.invalid/v1")
+        self.assertEqual(overridden["llm"]["providers"]["default"]["api_key_env"], "OVERRIDE_KEY")
+        self.assertEqual(overridden["llm"]["models"]["default"]["model"], "override-model")
+        self.assertNotIn("secret-should-not-be-written", (self.run_dir / "weaver.yaml").read_text("utf8"))
+
     def test_corrupted_session_and_missing_env_handled_cleanly(self):
         self.env_file.unlink()
         with self.assertRaisesRegex(FileNotFoundError, r"loom\.ps1.*\.env\.example"):
