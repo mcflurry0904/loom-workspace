@@ -126,7 +126,12 @@ def wait_exit(proc, timeout):
     try:
         proc.wait(timeout)
     except sp.TimeoutExpired:
-        print(f"Shutdown timeout for PID {proc.pid}, closing job", flush=True)
+        print(f"Shutdown timeout for PID {proc.pid}, killing process and closing job", flush=True)
+        try:
+            proc.kill()
+            proc.wait(2)
+        except (OSError, sp.TimeoutExpired):
+            pass
 
 
 def shutdown(child, browser, *, simulator=False):

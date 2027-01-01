@@ -1270,6 +1270,12 @@ class WorkspaceTests(unittest.TestCase):
         proc.stdout.close.assert_called_once_with()
         self.assertFalse(stop.exists())
 
+        hanging = Mock(pid=9999)
+        hanging.wait.side_effect = [service.sp.TimeoutExpired("weaver", 1), 0]
+        service.wait_exit(hanging, 1)
+        hanging.kill.assert_called_once_with()
+        self.assertEqual(hanging.wait.call_args_list, [((1,), {}), ((2,), {})])
+
     def test_corrupted_session_and_missing_env_handled_cleanly(self):
         self.env_file.unlink()
         with self.assertRaisesRegex(FileNotFoundError, r"loom\.ps1.*\.env\.example"):

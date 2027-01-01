@@ -349,6 +349,40 @@ def render(env, mode, serve, run_dir=None):
         weaver.setdefault("scheduler", {})["autostart"] = env["WEAVER_AUTOSTART"] == "1"
         db = target / ("hardware.db" if core else "artifacts/weaver.db")
         weaver.setdefault("storage", {})["path"] = str(db.resolve())
+        llm_base = env.get("WEAVER_LLM_BASE_URL", "").strip()
+        llm_model = env.get("WEAVER_LLM_MODEL", "").strip()
+        if llm_base and llm_model:
+            llm_protocol = env.get("WEAVER_LLM_PROTOCOL", "openai_compatible").strip()
+            key_env_raw = env.get("WEAVER_LLM_API_KEY_ENV", "WEAVER_LLM_API_KEY").strip()
+            api_key_env = key_env_raw if key_env_raw and key_env_raw.lower() != "none" else None
+            vision_flag = env.get("WEAVER_LLM_VISION", "0").strip().lower() in ("1", "true")
+            tools_flag = env.get("WEAVER_LLM_TOOLS", "1").strip().lower() in ("1", "true")
+            # 仅写入非敏感的端点与环境变量名引用，绝不把原始密钥落盘。
+            weaver["llm"] = {
+                "providers": {
+                    "default": {
+                        "protocol": llm_protocol,
+                        "base_url": llm_base.rstrip("/"),
+                        "api_key_env": api_key_env,
+                    }
+                },
+                "models": {
+                    "default": {
+                        "provider": "default",
+                        "model": llm_model,
+                        "capabilities": {
+                            "vision": vision_flag,
+                            "tools": tools_flag,
+                            "structured_output": "json_object",
+                        },
+                    }
+                },
+                "routing": {
+                    "router": ["default"],
+                    "planner": ["default"],
+                    "vision": ["default"] if vision_flag else [],
+                },
+            }
         add("weaver", weaver)
     else:
         del services["weaver"]
