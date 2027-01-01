@@ -48,6 +48,7 @@
 ### 可选环境变量（`.env`）
 
 - `LOOM_VIRTUAL_CAMERA_FPS`：控制无头虚拟相机推流帧率（默认 `6`），仅影响视频流顺滑度，不影响 Weaver 后端采样间隔。
+- `LOOM_COG_TWIN_DIR`：覆盖 `virtual-loom-3d` 加载的 `loom-cog` 孪生资产目录（默认读取预设配置或 `..\loom-cog\dist\twin`）。
 - `WEAVER_LLM_PROTOCOL` / `WEAVER_LLM_BASE_URL` / `WEAVER_LLM_MODEL` / `WEAVER_LLM_API_KEY_ENV` / `WEAVER_LLM_VISION` / `WEAVER_LLM_TOOLS`：配置厂商无关 LLM 接入。编排脚本只把非敏感字段和密钥环境变量名注入 `.runtime\weaver.yaml`，真实密钥请放在进程环境变量中，绝不写入仓库文件。
 
 开发者或接手的 Agent 请先阅读 [AGENTS.md](AGENTS.md)。
