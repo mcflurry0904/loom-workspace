@@ -1,4 +1,6 @@
 """Direct localhost checks, also usable as a process-compose exec probe."""
+import json
+import os
 import sys
 from http.client import HTTPConnection, HTTPException
 
@@ -16,6 +18,17 @@ def get(port, path):
             return response.headers, response.read()
     finally:
         conn.close()
+
+
+def android_screen(port, env):
+    slot_id = env["ANDROID_BRIDGE_SLOT"]
+    _, body = get(port, "/api/slots")
+    slot = next((s for s in json.loads(body) if s["slot_id"] == slot_id), {})
+    if not (slot.get("adapter_type") == "android_emulator" and slot.get("adapter_connected")
+            and slot.get("adapter_target") == env["ANDROID_GRPC_URL"]
+            and slot.get("adb_serial") == env["ANDROID_ADB_SERIAL"]):
+        raise ValueError(f"{slot_id} Android 未连上，{slot.get('adapter_error') or '等待画面'}")
+    return f"{slot_id} Android"
 
 
 def snapshot(port, camera="sentry"):
@@ -36,6 +49,8 @@ def snapshot(port, camera="sentry"):
 if __name__ == "__main__":
     try:
         port = int(sys.argv[1])
+        if os.environ.get("LOOM_ANDROID") == "1":
+            print(android_screen(port, os.environ))
         print("HTTP 200 non-placeholder", ", ".join(snapshot(port, cam) for cam in CAMERAS))
     except (HTTPException, OSError, ValueError, IndexError) as exc:
         print(f"Not ready: {exc}", file=sys.stderr)

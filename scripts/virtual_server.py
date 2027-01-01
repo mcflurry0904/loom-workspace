@@ -1,4 +1,5 @@
 """ASGI entry point run with the simulator's own Python environment."""
+import asyncio
 import sys
 from pathlib import Path
 
@@ -29,8 +30,12 @@ def serve(path):
         await app(scope, receive, send_frame)
 
     server = rack.server
-    uvicorn.run(application, host=server.host, port=server.http_port,
-                log_level=server.log_level.lower(), timeout_graceful_shutdown=5)
+    config = uvicorn.Config(application, host=server.host, port=server.http_port,
+                            log_level=server.log_level.lower(), timeout_graceful_shutdown=5)
+    # The renderer closes first. On Windows a reset in Proactor's socket shutdown
+    # can skip connection_lost and leave Uvicorn waiting on an already closed WebSocket.
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(uvicorn.Server(config).serve())
 
 
 if __name__ == "__main__":

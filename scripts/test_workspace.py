@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
+import android_bridge
 import config
 import loom
 import probe
@@ -37,6 +38,7 @@ class WorkspaceTests(unittest.TestCase):
             (loom, "RUN", self.run_dir),
             (loom, "STATE", self.run_dir / "session.json"),
             (service, "RUN", self.run_dir),
+            (android_bridge, "OWNER", self.run_dir / "android-emulator.json"),
         ):
             mock = patch.object(obj, name, value)
             mock.start()
@@ -50,12 +52,22 @@ class WorkspaceTests(unittest.TestCase):
         services = config.read(self.run_dir / "stack.yaml")["processes"]
         self.assertEqual(set(services), set(names))
         self.assertEqual(set(commands), set(names))
+        self.assertEqual("magic-cloth" in names, "weaver" in names and env["MAGIC_CLOTH_ENABLED"] == "1")
+        if "magic-cloth" in names:
+            provider = services["magic-cloth"]
+            self.assertEqual(provider["depends_on"], {"weaver": {"condition": "process_healthy"}})
+            self.assertEqual(provider["readiness_probe"]["http_get"], {
+                "host": "127.0.0.1", "port": int(env["MAGIC_CLOTH_PORT"]), "path": "/health",
+            })
+            self.assertEqual(provider["working_dir"], str(self.root))
         for key, row in services.items():
             self.assertEqual(row["entrypoint"][3], key)
             self.assertTrue(set(row.get("depends_on", {})).issubset(names))
             readiness = row["readiness_probe"]
             port = env[config.KEYS[key] + "_PORT"]
-            if key == config.SIMULATOR:
+            if key == android_bridge.NAME:
+                self.assertIn("android_bridge.py", readiness["exec"]["command"])
+            elif key == config.RENDERER:
                 self.assertNotIn("http_get", readiness)
                 self.assertEqual(readiness["exec"]["command"], f"python.exe -B -S scripts/probe.py {port}")
             else:
@@ -66,22 +78,30 @@ class WorkspaceTests(unittest.TestCase):
     def test_legacy_env_and_custom_ports(self):
         lines = self.env_file.read_text("utf8").splitlines()
         self.env_file.write_text(
-            "\n".join(line for line in lines if "LOOM_ARENA" not in line),
+            "\n".join(line for line in lines if "LOOM_ARENA" not in line and "MAGIC_CLOTH" not in line),
             encoding="utf8",
         )
         env = config.settings()
+        self.assertEqual(env["MAGIC_CLOTH_PORT"], "8795")
+        self.assertEqual(env["MAGIC_CLOTH_URL"], "http://127.0.0.1:8795")
+        self.assertEqual(Path(env["MAGIC_CLOTH_CONFIG"]), config.MAGIC_CLOTH / "config/service.yaml")
+        self.assertIn("magic-cloth", self.graph("dev", True))
         self.assertEqual(env["LOOM_ARENA_URL"], "http://127.0.0.1:8791")
         self.assertEqual(env["WEAVER_API_URL"], "http://127.0.0.1:8790")
         with self.env_file.open("a", encoding="utf8") as f:
             f.write(
                 "\nLOOM_ARENA_PORT=18791\nLOOM_VIRTUAL_PORT=18770\nLOOM_GATEWAY_PORT=18760\n"
+                "MAGIC_CLOTH_PORT=18795\n"
             )
+        self.assertEqual(config.settings()["MAGIC_CLOTH_URL"], "http://127.0.0.1:18795")
         services = self.graph("arena", False)
         self.assertEqual(
-            set(services), {"virtual-loom-3d", "loom-gateway", "loom-arena"}
+            set(services), {"virtual-loom-3d", "virtual-renderer", "loom-gateway", "loom-arena"}
         )
         arena = config.read(self.run_dir / "loom-arena.yaml")
-        self.assertEqual(arena["arena"], {"port": 18791, "host": "127.0.0.1"})
+        self.assertEqual(arena["arena"]["port"], 18791)
+        self.assertEqual(arena["arena"]["host"], "127.0.0.1")
+        self.assertEqual(Path(arena["arena"]["db_path"]), self.run_dir / "arena/loom_arena.sqlite3")
         self.assertEqual(arena["gateway"]["base_url"], "http://127.0.0.1:18760")
         self.assertEqual(arena["virtual_stage"]["ws_base_url"], "ws://127.0.0.1:18770")
         self.assertEqual(
@@ -94,35 +114,319 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(arena["probe"]["mode"], "gateway")
 
     def test_conflicting_port_rejected(self):
-        with self.env_file.open("a", encoding="utf8") as f:
-            f.write("\nLOOM_ARENA_PORT=8790\n")
-        with self.assertRaisesRegex(ValueError, "重复"):
-            config.settings()
+        original = self.env_file.read_text("utf8")
+        for key in ("LOOM_ARENA_PORT", "MAGIC_CLOTH_PORT"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"{key}.*重复"):
+                self.env_file.write_text(original + f"\n{key}=8790\n", "utf8")
+                config.settings()
 
     def test_arena_ui_does_not_apply_weaver_policy(self):
         services = self.graph("arena", True, LOOM_VIRTUAL_BROWSER="headed")
         self.assertNotIn("weaver", services)
-        self.assertNotIn("--matrix", services[config.SIMULATOR]["entrypoint"])
+        self.assertNotIn("--matrix", services[config.RENDERER]["entrypoint"])
         commands = json.loads((self.run_dir / "commands.json").read_text("utf8"))
-        self.assertNotIn("--headless=new", commands[config.SIMULATOR]["browser"])
+        self.assertNotIn("--headless=new", commands[config.RENDERER]["command"])
         self.assertEqual(list(services["loom-arena"]["depends_on"]), ["loom-gateway"])
 
     def test_existing_stacks(self):
-        virtual = {"virtual-loom-3d", "loom-gateway"}
+        virtual = {"virtual-loom-3d", "virtual-renderer", "loom-gateway"}
         dev = self.graph("dev", True)
-        self.assertEqual(set(dev), virtual | {"weaver"})
-        self.assertEqual(list(dev), list(config.read(self.root / "process-compose.yaml")["processes"]))
-        self.assertEqual([row["namespace"] for row in dev.values()], ["virtual", "core", "app"])
-        self.assertIn("--matrix", dev[config.SIMULATOR]["entrypoint"])
-        for name, dependency in (("loom-gateway", config.SIMULATOR), ("weaver", "loom-gateway")):
+        self.assertEqual(set(dev), virtual | {"weaver", "magic-cloth", "loom-arena"})
+        self.assertEqual(dev, self.graph("exam", True))
+        self.assertEqual([row["namespace"] for row in dev.values()], ["virtual", "virtual", "core", "app", "app", "app"])
+        self.assertIn("--matrix", dev[config.RENDERER]["entrypoint"])
+        for name, dependency in ((config.RENDERER, config.SIMULATOR), ("loom-gateway", config.RENDERER),
+                                 ("weaver", "loom-gateway")):
             self.assertEqual(dev[name]["depends_on"], {dependency: {"condition": "process_healthy"}})
         self.assertEqual(set(self.graph("infra", False)), virtual)
+        self.assertEqual(set(self.graph("dev", False)), virtual)
         self.assertEqual(
             set(self.graph("core", True, LOOM_SERIAL_DEVICE="COM3")),
-            {"loom-gateway", "weaver"},
+            {"loom-gateway", "weaver", "magic-cloth"},
         )
 
-    def test_3d_service_owns_browser_and_uses_same_port_for_probe(self):
+    def test_dev_standby_is_explicit_and_auto_run_requires_switch(self):
+        with self.env_file.open("a", encoding="utf8") as f:
+            f.write("\nWEAVER_AUTOSTART=1\nLOOM_GATEWAY_PORT=18760\n")
+        with patch.dict(loom.os.environ, WEAVER_AUTOSTART="1"):
+            for flag in (False, True):
+                with self.subTest(auto_run=flag), patch.object(loom, "up") as up:
+                    loom.main(["up", "--auto-run"] if flag else ["up"])
+                    env, mode = up.call_args.args
+                    self.assertEqual(mode, "dev")
+                    self.assertEqual(env["WEAVER_AUTOSTART"], str(int(flag)))
+                    with (patch.object(loom, "has_serve", return_value=True),
+                          patch.object(loom, "listeners", return_value=set()),
+                          patch.object(loom, "validate_service"), patch.object(loom, "say")):
+                        loom.prepare(env, mode, False, True)
+                    launch, names = json.loads((self.run_dir / "launch.json").read_text("utf8"))
+                    self.assertEqual(launch["WEAVER_AUTOSTART"], str(int(flag)))
+                    self.assertIn("loom-arena", names)
+                    self.assertIn("magic-cloth", names)
+                    self.assertNotIn(android_bridge.NAME, names)
+                    self.assertIs(config.read(self.run_dir / "weaver.yaml")["scheduler"]["autostart"], flag)
+                    self.assertEqual(config.read(self.run_dir / "loom-arena.yaml")["gateway"]["base_url"],
+                                     "http://127.0.0.1:18760")
+
+    def test_android_defaults_and_slot_wiring_from_legacy_env(self):
+        self.env_file.write_text("\n".join(line for line in self.env_file.read_text("utf8").splitlines()
+                                            if not line.startswith(("ANDROID_", "MAGIC_CLOTH_"))), "utf8")
+        env = config.settings(android=True)
+        self.assertEqual(env["ANDROID_SDK_ROOT"], r"C:\Android\Sdk")
+        self.assertEqual(env["ANDROID_AVD_NAME"], "magic_cloth_api35")
+        self.assertEqual(env["ANDROID_ADB_SERIAL"], "emulator-5554")
+        self.assertEqual(env["ANDROID_GRPC_URL"], "grpc://127.0.0.1:8554")
+        self.assertEqual(env["ANDROID_BRIDGE_SLOT"], "phone_01")
+        self.assertEqual(Path(env["MAGIC_CLOTH_APK_PATH"]), self.root.parent / "magic-cloth/workspace/builds/magic-cloth-x86_64.apk")
+        for slot in ("phone_01", "phone_08", None):
+            with self.subTest(slot=slot):
+                graph = self.graph("dev", True, LOOM_ANDROID="1" if slot else "0",
+                                   ANDROID_BRIDGE_SLOT=slot or "phone_01")
+                commands = json.loads((self.run_dir / "commands.json").read_text("utf8"))
+                if slot:
+                    self.assertEqual(graph[config.SIMULATOR]["depends_on"],
+                                     {android_bridge.NAME: {"condition": "process_healthy"}})
+                    args = commands[android_bridge.NAME]["command"]
+                    for flag in ("-no-window", "-no-audio", "-no-boot-anim", "-grpc-use-token"):
+                        self.assertIn(flag, args)
+                    for key, val in (("-port", "5554"), ("-avd", "magic_cloth_api35"), ("-grpc", "8554")):
+                        self.assertEqual(args[args.index(key) + 1], val)
+                else:
+                    self.assertNotIn("depends_on", graph[config.SIMULATOR])
+                    self.assertNotIn(android_bridge.NAME, commands)
+                stage = config.read(self.run_dir / "virtual-loom-3d.yaml")["slots"]
+                cloth = config.read(self.run_dir / "magic-cloth.yaml")["slot_bindings"]
+                self.assertEqual(len(stage), 8)
+                for phone in stage:
+                    key = phone["slot_id"]
+                    if key == slot:
+                        self.assertEqual(phone["adapter_type"], "android_emulator")
+                        self.assertEqual(phone["adapter_target"], "grpc://127.0.0.1:8554")
+                        self.assertEqual(phone["adb_serial"], "emulator-5554")
+                        self.assertEqual(cloth[key], {"backend": "adb", "serial": "emulator-5554",
+                                                      "package": "com.magiccloth.host"})
+                    else:
+                        self.assertEqual(phone.get("adapter_type", "web_mock"), "web_mock")
+                        self.assertEqual(cloth[key], {"backend": "mock"})
+
+    def test_android_custom_slot_ports_and_invalid_settings(self):
+        source = self.env_file.read_text("utf8")
+        self.env_file.write_text(source + "\nANDROID_GRPC_PORT=18554\nANDROID_ADB_SERIAL=emulator-5556\n", "utf8")
+        with patch.object(loom, "doctor") as doctor:
+            loom.main(["doctor", "--android", "--android-slot", "phone_02"])
+            env, mode = doctor.call_args.args
+        config.render(env, mode, True)
+        slot = config.read(self.run_dir / "virtual-loom-3d.yaml")["slots"][1]
+        self.assertEqual(slot["adapter_target"], "grpc://127.0.0.1:18554")
+        self.assertEqual(android_bridge.validate(env), 5556)
+        self.assertEqual(config.read(self.run_dir / "magic-cloth.yaml")["slot_bindings"]["phone_02"]["serial"],
+                         "emulator-5556")
+        for setting in ("ANDROID_GRPC_PORT=8791", "ANDROID_GRPC_PORT=5555", "ANDROID_ADB_SERIAL=emulator-5555",
+                        "ANDROID_ADB_SERIAL=usb-device", "LOOM_GATEWAY_PORT=5554"):
+            self.env_file.write_text(source + "\n" + setting, "utf8")
+            with self.subTest(setting=setting), self.assertRaises(ValueError):
+                config.settings(android=True)
+        with self.assertRaisesRegex(ValueError, "没有机位"):
+            config.render({**env, "ANDROID_BRIDGE_SLOT": "phone_99"}, "dev", True)
+
+    def test_android_doctor_checks_sdk_avd_apk_and_port_without_starting_adb(self):
+        env = config.settings(android=True)
+        env.update(ANDROID_SDK_ROOT=str(self.root), MAGIC_CLOTH_APK_PATH=str(self.root / "missing.apk"))
+        with (
+            patch.object(android_bridge, "_tool", return_value=Mock(returncode=0, stdout="other")) as tool,
+            patch.object(android_bridge, "_listeners", return_value=set()) as ports,
+            patch.object(loom.psutil, "process_iter", return_value=[]),
+            patch.object(loom, "has_serve", return_value=True),
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+        ):
+            for rel in ("emulator/emulator.exe", "platform-tools/adb.exe"):
+                path = self.root / rel
+                with self.assertRaisesRegex(RuntimeError, path.name):
+                    loom.select_services(env, "dev")
+                path.parent.mkdir()
+                path.touch()
+            with self.assertRaisesRegex(RuntimeError, "ANDROID_AVD_NAME"):
+                loom.select_services(env, "dev")
+            tool.return_value.stdout = "magic_cloth_api35\n"
+            self.assertEqual(loom.select_services(env, "dev"), ("dev", True))
+            self.assertIn("MAGIC_CLOTH_APK_PATH", out.getvalue())
+            ports.return_value = {(8554, 44)}
+            with self.assertRaisesRegex(RuntimeError, "8554.*不会接管"):
+                loom.select_services(env, "exam")
+            self.assertTrue(all(c.args[0][-1] == "-list-avds" for c in tool.call_args_list))
+
+    def test_android_install_only_after_boot_and_only_if_missing(self):
+        env = config.settings(android=True)
+        apk = self.root / "my app.apk"
+        env["MAGIC_CLOTH_APK_PATH"] = str(apk)
+        proc = Mock()
+        with (
+            patch.object(android_bridge, "_owns_ports", return_value=True) as own,
+            patch.object(android_bridge, "_adb") as adb,
+            patch.object(android_bridge.time, "sleep"),
+            patch.object(sys, "stdout", new_callable=io.StringIO),
+        ):
+            booting = Mock(returncode=0, stdout="0")
+            ready = Mock(returncode=0, stdout="1")
+            installed = Mock(returncode=0, stdout="package:/data/app/base.apk")
+            missing = Mock(returncode=1, stdout="", stderr="")
+            adb.side_effect = [ready, missing]
+            with self.assertRaisesRegex(RuntimeError, "MAGIC_CLOTH_APK_PATH"):
+                android_bridge._prepare_device(env, proc, lambda: False)
+            apk.touch()
+            adb.reset_mock()
+            adb.side_effect = [booting, ready, missing, Mock(returncode=0), installed, ready, installed]
+            for _ in range(2):
+                android_bridge._prepare_device(env, proc, lambda: False)
+            installs = [c.args[1:] for c in adb.call_args_list if c.args[1] == "install"]
+            self.assertEqual(installs, [("install", "-r", str(apk))])
+            own.return_value = False
+            adb.reset_mock()
+            self.assertFalse(android_bridge._booted(env, proc))
+            android_bridge._shutdown(env, proc)
+            adb.assert_not_called()
+
+    def test_android_status_checks_device_package_and_grpc_ownership(self):
+        env = config.settings(android=True)
+        state = {"env": env, "names": [android_bridge.NAME]}
+        self.assertIn("ANDROID_GRPC", loom.keys(state["names"]))
+        rows = {android_bridge.NAME: {"is_running": True, "is_ready": "Ready", "pid": 42}}
+        parent = Mock(pid=42)
+        parent.children.return_value = [Mock(pid=43)]
+        with (
+            patch.object(loom, "processes", return_value=rows),
+            patch.object(android_bridge, "_owner", return_value=parent),
+            patch.object(android_bridge, "_listeners", return_value={(5554, 43), (8554, 99)}) as ports,
+            patch.object(android_bridge, "_adb") as adb,
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertFalse(loom.check(state))
+            adb.assert_not_called()
+            ports.return_value = {(5554, 43), (8554, 43)}
+            adb.side_effect = [Mock(returncode=0, stdout="0"), Mock(returncode=0, stdout="1"),
+                               Mock(returncode=0, stdout="package:/data/app/base.apk")]
+            self.assertFalse(loom.check(state))
+            self.assertTrue(loom.check(state, display=True))
+            self.assertRegex(out.getvalue(), r"android-emulator.*8554.*Ready.*OK.*emulator-5554.*phone_01")
+
+    def test_android_clean_requires_exact_owner_and_preserves_external_listener(self):
+        env = config.settings(android=True)
+        args = android_bridge.command(env)
+        owner = Mock(pid=42)
+        owner.cmdline.return_value = args
+        owner.exe.return_value = args[0]
+        owner.create_time.return_value = 12
+        child = Mock(pid=43)
+        child.name.return_value = "qemu-system-x86_64-headless.exe"
+        owner.children.return_value = [child]
+        android_bridge.OWNER.write_text("[42, 11]", "utf8")
+        with (
+            patch.object(loom, "current", return_value=None),
+            patch.object(loom.psutil, "process_iter", return_value=[]),
+            patch.object(loom.psutil, "Process", return_value=owner),
+            patch.object(loom, "listeners", return_value={(8554, 42)}) as busy,
+            patch.object(loom, "report"),
+            patch.object(android_bridge, "_listeners", return_value={(5554, 43), (8554, 43)}),
+            patch.object(android_bridge, "_adb") as adb,
+            patch.object(sys, "stdout", new_callable=io.StringIO),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "已保留"):
+                loom.clean(env)
+            owner.kill.assert_not_called()
+            child.kill.assert_not_called()
+            adb.assert_not_called()
+            owner.create_time.return_value = 11
+            busy.return_value = set()
+            loom.clean(env)
+            adb.assert_called_once_with(env, "emu", "kill", timeout=4)
+            child.kill.assert_called_once()
+            owner.kill.assert_called_once()
+            self.assertFalse(android_bridge.OWNER.exists())
+
+    def test_workspace_probe_checks_live_standby_and_reports_entrances(self):
+        env = config.settings()
+        names = ["weaver", "loom-arena"]
+        state = {"env": env, "names": names}
+        rows = {name: {"is_running": True, "is_ready": "Ready"} for name in names}
+        weaver = {"healthy": True, "standby": True, "auto_cruise_enabled": False}
+        responses = {env["WEAVER_API_URL"] + "/health": weaver, env["LOOM_ARENA_URL"] + "/health": {"status": "ok"}}
+        with (
+            patch.object(loom, "processes", return_value=rows),
+            patch.object(loom, "request", side_effect=responses.__getitem__),
+            patch.object(loom.sp, "run", return_value=Mock(returncode=0)) as run,
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertTrue(loom.check(state, show_ready=True))
+            loom.show_web({"env": env, "names": [*names, config.SIMULATOR]})
+            for text in ("全栈已静默待命，等待你的指令", "8790/", "8791/", "8770/"):
+                self.assertIn(text, out.getvalue())
+            with self.assertRaises(SystemExit) as rc:
+                loom.probe(state, [])
+            self.assertEqual(rc.exception.code, 0)
+            run.assert_called_once()
+            run.reset_mock()
+            for busy in ({"standby": False}, {"auto_cruise_enabled": True}, {"breaker": "OPEN"}):
+                with patch.dict(weaver, busy), self.assertRaisesRegex(RuntimeError, "待命"):
+                    loom.probe(state, [])
+            run.assert_not_called()
+
+    def test_cloth_config_and_catalog_do_not_move_with_runtime(self):
+        source = self.root / "my slots.yaml"
+        slots = {"phone_01": {"backend": "adb", "serial": "emulator-5554"}}
+        config.save(source, {"host": "0.0.0.0", "port": 1, "base_url": "http://stale",
+                             "weaver_url": None, "slot_bindings": slots, "default_backend": None})
+        original = source.read_bytes()
+        with self.env_file.open("a", encoding="utf8") as f:
+            f.write("\nMAGIC_CLOTH_CONFIG=my slots.yaml\nWEAVER_API_PORT=18790\nMAGIC_CLOTH_PORT=18795\n")
+        self.graph("dev", True)
+        path = self.run_dir / "magic-cloth.yaml"
+        cfg = config.read(path)
+        self.assertEqual(cfg, {"host": "127.0.0.1", "port": 18795, "base_url": "http://127.0.0.1:18795",
+                               "weaver_url": "http://127.0.0.1:18790", "slot_bindings": slots,
+                               "default_backend": None})
+        self.assertEqual(config.read(self.run_dir / "weaver.yaml")["api"]["port"], 18790)
+        self.assertEqual(source.read_bytes(), original)
+        spec = json.loads((self.run_dir / "commands.json").read_text("utf8"))["magic-cloth"]
+        self.assertEqual(spec["cwd"], str(config.REPOS / "magic-cloth"))
+        self.assertEqual(spec["command"], [
+            str(config.MAGIC_CLOTH / "pipeline/.venv/Scripts/python.exe"),
+            "-B", "-m", "service", "serve", "--config", str(path),
+        ])
+        # The real provider loads service/catalog.yaml and checks app/src/cloths
+        # before lifespan. This neither touches a device nor registers with Weaver.
+        loom.validate_service("magic-cloth", path)
+        del cfg["slot_bindings"]["phone_01"]["serial"]
+        config.save(path, cfg)
+        with self.assertRaisesRegex(RuntimeError, "magic-cloth.*校验失败"):
+            loom.validate_service("magic-cloth", path)
+
+    def test_cloth_optional_when_disabled_or_weaver_unavailable(self):
+        with self.env_file.open("a", encoding="utf8") as f:
+            f.write("\nMAGIC_CLOTH_CONFIG=missing.yaml\n")
+        env = config.settings()
+        with patch.object(loom, "has_serve", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "魔法布.*missing.yaml.*MAGIC_CLOTH_ENABLED=0"):
+                loom.select_services(env, "dev")
+            self.assertEqual(loom.select_services(env, "infra"), ("infra", False))
+            self.assertEqual(loom.select_services(env, "arena"), ("arena", False))
+            env["MAGIC_CLOTH_ENABLED"] = "0"
+            self.assertEqual(loom.select_services(env, "dev"), ("dev", True))
+        self.assertEqual(set(self.graph("dev", True, MAGIC_CLOTH_ENABLED="0")),
+                         {config.SIMULATOR, config.RENDERER, "loom-gateway", "weaver", "loom-arena"})
+        self.assertFalse((self.run_dir / "magic-cloth.yaml").exists())
+
+    def test_cloth_environment_does_not_override_rendered_endpoints_or_slots(self):
+        expected = {"MAGIC_CLOTH_PORT": "18795", "MAGIC_CLOTH_URL": "http://127.0.0.1:18795",
+                    "WEAVER_API_URL": "http://127.0.0.1:18790"}
+        stale = {"MAGIC_CLOTH_HOST": "0.0.0.0", "MAGIC_CLOTH_BASE_URL": "http://old",
+                 "MAGIC_CLOTH_WEAVER_URL": "http://old", "MAGIC_CLOTH_SLOT_BINDINGS": "{}"}
+        with patch.dict(service.os.environ, {**expected, **stale}):
+            child = service.cloth_environment()
+            self.assertEqual({k: child[k] for k in expected}, expected)
+            self.assertTrue(stale.keys().isdisjoint(child))
+            self.assertNotIn("MAGIC_CLOTH_PORT", service.cloth_environment(validate=True))
+
+    def test_renderer_uses_same_port_as_3d_backend(self):
         with self.env_file.open("a", encoding="utf8") as f:
             f.write("\nLOOM_VIRTUAL_PORT=18770\n")
         services = self.graph("dev", True)
@@ -133,7 +437,7 @@ class WorkspaceTests(unittest.TestCase):
             [str(config.REPOS / simulator / "backend/.venv/Scripts/python.exe"),
              "-B", str(config.VIRTUAL_SERVER), str(self.run_dir / "virtual-loom-3d.yaml")],
         )
-        browser = commands[simulator]["browser"]
+        browser = commands[config.RENDERER]["command"]
         self.assertEqual(browser[0], str(config.CHROME))
         self.assertIn("--headless=new", browser)
         self.assertEqual(browser[-1], "http://127.0.0.1:18770/")
@@ -174,10 +478,9 @@ class WorkspaceTests(unittest.TestCase):
             loom.show_web({"names": ["weaver"], "env": env}, web=True)
             browser.assert_called_once_with(env["WEAVER_API_URL"] + "/")
             browser.reset_mock()
-            # exam: both consoles, exam room last so it ends up in front.
+            # One browser tab even though all three URLs are printed.
             loom.show_web({"names": [config.SIMULATOR, "loom-gateway", "weaver", "loom-arena"], "env": env}, web=True)
-            self.assertEqual(browser.call_args_list,
-                             [call(env["WEAVER_API_URL"] + "/"), call(env["LOOM_ARENA_URL"] + "/")])
+            browser.assert_called_once_with(env["WEAVER_API_URL"] + "/")
             browser.reset_mock()
             loom.show_web({"names": [config.SIMULATOR, "loom-gateway"], "env": env}, web=True)
             browser.assert_not_called()
@@ -197,10 +500,11 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn(loom.PROBE_TIP, lines)
             self.assertFalse(any("/cloth/" in line for line in lines))
 
-    def test_exam_mode_runs_weaver_with_readonly_arena(self):
+    def test_exam_alias_runs_standby_weaver_and_real_gateway_arena(self):
         services = self.graph("exam", True)
-        self.assertEqual(list(services), [config.SIMULATOR, "loom-gateway", "weaver", "loom-arena"])
-        self.assertIn("--matrix", services[config.SIMULATOR]["entrypoint"])
+        self.assertEqual(list(services), [config.SIMULATOR, config.RENDERER, "loom-gateway",
+                                         "weaver", "magic-cloth", "loom-arena"])
+        self.assertIn("--matrix", services[config.RENDERER]["entrypoint"])
         self.assertEqual(services["loom-arena"]["depends_on"], {"loom-gateway": {"condition": "process_healthy"}})
         self.assertEqual(services["loom-arena"]["namespace"], "app")
         self.assertIn("weaver.stop", services["weaver"]["shutdown"]["command"])
@@ -208,15 +512,15 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("&id", (self.run_dir / "stack.yaml").read_text("utf8"))
         env = config.settings()
         arena = config.read(self.run_dir / "loom-arena.yaml")
-        # The exam room must never be able to reach the gateway Weaver is driving.
-        self.assertNotIn(env["LOOM_GATEWAY_PORT"], json.dumps(arena))
-        self.assertEqual(arena["gateway"]["base_url"], env["LOOM_ARENA_URL"] + config.READONLY_GATEWAY)
-        self.assertEqual(arena["probe"]["mode"], "sim_local")
-        self.assertEqual(arena["arena"], {"host": "127.0.0.1", "port": 8791})
+        self.assertEqual(arena["gateway"], {"base_url": env["LOOM_GATEWAY_URL"]})
+        self.assertEqual(arena["probe"]["mode"], "gateway")
+        self.assertEqual(arena["arena"]["port"], 8791)
+        self.assertEqual(Path(arena["arena"]["artifacts_dir"]), self.run_dir / "arena/artifacts")
         self.assertEqual(arena["virtual_stage"]["ws_base_url"], "ws://127.0.0.1:8770")
         self.assertEqual(len(arena["probe"]["slots"]), 8)
         weaver = config.read(self.run_dir / "weaver.yaml")
         self.assertEqual(weaver["gateway_url"], env["LOOM_GATEWAY_URL"])
+        self.assertIs(weaver["scheduler"]["autostart"], False)
         for svc in ("weaver", "loom-arena"):
             loom.validate_service(svc, self.run_dir / f"{svc}.yaml")
 
@@ -237,19 +541,73 @@ class WorkspaceTests(unittest.TestCase):
             say.reset_mock()
             loom.report({(8791, 1)})
             self.assertEqual(say.call_count, 2)
-            self.assertIn("-Mode exam", say.call_args.args[0])
+            self.assertIn("up -Web", say.call_args.args[0])
             say.reset_mock()
             loom.report({(8791, 3)})
             self.assertEqual(say.call_count, 1)
             self.assertIn("elevated.exe", say.call_args.args[0])
             self.assertNotIn("unknown", say.call_args.args[0])
 
+    def test_cloth_doctor_checks_files_config_and_busy_port(self):
+        env = config.settings()
+        env["LOOM_SERIAL_DEVICE"] = "COM3"
+        env["MAGIC_CLOTH_PORT"] = "18795"
+        env["MAGIC_CLOTH_URL"] = "http://127.0.0.1:18795"
+        busy = Mock(status="LISTEN", laddr=Mock(port=18795), pid=42)
+        with (
+            patch.object(loom, "has_serve", return_value=True),
+            patch.object(loom, "required_files", return_value=[]),
+            patch.object(loom.sp, "check_output", return_value=b"Version: test"),
+            patch.object(loom.sp, "run"),
+            patch.object(loom, "check_manifest"),
+            patch.object(loom, "validate_service") as validate,
+            patch.object(loom.psutil, "net_connections", return_value=[busy]),
+            patch.object(loom, "say"),
+            patch.object(loom, "report") as report,
+        ):
+            for mode in ("dev", "exam", "core"):
+                with self.subTest(mode=mode):
+                    validate.reset_mock()
+                    with self.assertRaisesRegex(RuntimeError, "端口冲突"):
+                        loom.doctor(env, mode)
+                    report.assert_called_with({(18795, 42)})
+                    self.assertIn(("magic-cloth", "magic-cloth.yaml"),
+                                  [(c.args[0], c.args[1].name) for c in validate.call_args_list])
+            with patch.dict(loom.EXE, {"magic-cloth": self.root / "missing-python.exe"}):
+                with self.assertRaisesRegex(RuntimeError, "魔法布.*missing-python.exe"):
+                    loom.doctor(env, "dev")
+                for mode in ("arena", "infra"):
+                    loom.doctor(env, mode)
+                    report.assert_called_with(set())
+
+    def test_cloth_health_reports_registration_without_blocking_ready(self):
+        env = config.settings()
+        state = {"env": env, "names": ["magic-cloth"]}
+        row = {"is_running": True, "is_ready": "Ready", "pid": 42}
+        info = {"status": "ok", "cloth_count": 4, "weaver_registered": False}
+        url = "http://127.0.0.1:8795/health"
+        with (
+            patch.object(loom, "processes", return_value={"magic-cloth": row}),
+            patch.object(loom, "request", return_value=info) as request,
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertTrue(loom.check(state, show_ready=True))
+            request.assert_called_once_with(url)
+            self.assertIn("OK (4 cloths, registering)", out.getvalue())
+            info["weaver_registered"] = True
+            self.assertTrue(loom.check(state, display=True))
+            self.assertRegex(out.getvalue(), r"magic-cloth.*8795/health.*Ready.*OK \(4 cloths, registered\)")
+            info["status"] = "error"
+            self.assertFalse(loom.check(state))
+            row["is_ready"] = "Pending"
+            info["status"] = "ok"
+            self.assertFalse(loom.check(state))
+
     def test_exam_mode_needs_weaver_serve(self):
         env = config.settings()
         with patch.object(loom, "has_serve", return_value=False), patch.object(loom, "say"):
-            with self.assertRaisesRegex(RuntimeError, "-Mode arena"):
-                loom.select_services(env, "exam")
-            self.assertEqual(loom.select_services(env, "dev"), ("infra", False))
+            for mode in ("dev", "exam"):
+                self.assertEqual(loom.select_services(env, mode), ("arena", False))
         with patch.object(loom, "has_serve", return_value=True):
             self.assertEqual(loom.select_services(env, "exam"), ("exam", True))
         self.assertIn(loom.EXE["weaver"], loom.required_files("exam"))
@@ -259,9 +617,8 @@ class WorkspaceTests(unittest.TestCase):
     def test_probe_requires_ready_arena(self):
         with patch.object(loom.sp, "run") as run, patch.object(loom, "check") as check:
             for state, hint in (
-                (None, "-Mode arena"),
-                ({"names": ["weaver"]}, "旁路录制"),
-                ({"names": ["loom-arena", "weaver"]}, "旁路录制"),
+                (None, "考场还没开"),
+                ({"names": ["weaver"]}, "考场还没开"),
             ):
                 with self.assertRaisesRegex(RuntimeError, hint):
                     loom.probe(state, [])
@@ -360,6 +717,8 @@ class WorkspaceTests(unittest.TestCase):
         for source, expected in (
             (good.replace("LOOM_GATEWAY_PORT=8760", ""), "缺少端口 LOOM_GATEWAY_PORT"),
             (good.replace("8760", "bad"), "LOOM_GATEWAY_PORT 应为"),
+            (good + "\nMAGIC_CLOTH_URL=http://127.0.0.1:1", "MAGIC_CLOTH_URL 应为"),
+            (good + "\nMAGIC_CLOTH_ENABLED=maybe", "MAGIC_CLOTH_ENABLED"),
             ("# comment\nBROKEN\n" + good, "第 2 行.*BROKEN"),
             (good.replace("{LOOM_GATEWAY_PORT}", "{BAD_PORT}"), "LOOM_GATEWAY_URL.*未知变量 BAD_PORT"),
             (good.replace("{LOOM_GATEWAY_PORT}", "{LOOM_GATEWAY_PORT"), "LOOM_GATEWAY_URL.*格式错误"),
@@ -409,7 +768,9 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(loom, "current") as current, patch.object(loom, "settings") as settings:
             for argv in ([], ["typo"], ["down", "--ui"], ["status", "infra"], ["doctor", "--detached"],
                          ["up", "typo"], ["up", "core", "--ui"], ["up", "infra", "--web"],
-                         ["probe", "--actions-per-slot", "0"], ["up", "--we"]):
+                         ["probe", "--actions-per-slot", "0"], ["up", "--we"], ["up", "core", "--android"],
+                         ["doctor", "infra", "--android"], ["up", "--android-slot", "phone_02"],
+                         ["up", "arena", "--auto-run"], ["status", "--android"]):
                 with self.subTest(argv=argv), patch.object(sys, "stderr", new_callable=io.StringIO) as errors:
                     with self.assertRaises(SystemExit) as result:
                         loom.main(argv)
@@ -455,7 +816,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_up_releases_lock_after_errors_and_before_background_checks(self):
         supervisor = Mock(pid=123)
         supervisor.poll.return_value = None
-        state = {"owner": [123, 1]}
+        state = {"owner": [123, 1], "names": ["loom-arena"]}
 
         def check_unlocked(*args, **kwargs):
             with loom.startup_lock():
@@ -490,9 +851,112 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines()[1:], [f"log {n}" for n in range(5, 20)])
         supervisor.kill.assert_not_called()
 
+    def test_detached_timeout_prints_health_table_before_log_and_stop(self):
+        supervisor = Mock(pid=123)
+        supervisor.poll.return_value = None
+        env = config.settings()
+        state = {"owner": [123, 1], "names": ["loom-gateway", "weaver"], "env": env}
+        rows = {
+            "loom-gateway": {"is_running": True, "is_ready": "Ready"},
+            "weaver": {"is_running": True, "is_ready": "Pending"},
+        }
+        replies = {
+            env["LOOM_GATEWAY_URL"] + "/health": {"status": "ok"},
+            env["WEAVER_API_URL"] + "/health": {"healthy": False, "breaker": "OPEN", "reason": "storage unavailable"},
+        }
+        (self.run_dir / "stack.log").write_text("GET /health 200 OK\n", "utf8")
+
+        before_stop = []
+        with (
+            patch.object(loom, "prepare"),
+            patch.object(loom, "start_background", return_value=supervisor),
+            patch.object(loom, "current", return_value=state),
+            patch.object(loom.time, "monotonic", side_effect=[0, 0, 241]),
+            patch.object(loom, "processes", return_value=rows),
+            patch.object(loom, "request", side_effect=replies.__getitem__),
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+            patch.object(loom, "stop", side_effect=lambda _: before_stop.append(out.getvalue())) as stop,
+            self.assertRaisesRegex(RuntimeError, "后台启动超时"),
+        ):
+            loom.up(env, "dev", detached=True)
+        stop.assert_called_once_with(state)
+        table, log_line, _ = before_stop[0].partition("GET /health 200 OK")
+        self.assertTrue(log_line)
+        self.assertRegex(table, r"SERVICE.*PROBE.*HTTP")
+        self.assertRegex(table, r"loom-gateway.*Ready.*OK")
+        self.assertRegex(table, r"weaver.*Pending.*/health.*healthy.*storage unavailable")
+
+    def test_detached_log_and_stop_errors_preserve_startup_failure(self):
+        supervisor = Mock(pid=123)
+        supervisor.poll.return_value = None
+        state = {"owner": [123, 1]}
+        failure = RuntimeError("weaver 已退出，退出码 17")
+        with (
+            patch.object(loom, "prepare"),
+            patch.object(loom, "start_background", return_value=supervisor),
+            patch.object(loom, "current", return_value=state),
+            patch.object(loom, "wait_ready", side_effect=failure),
+            patch.object(loom, "log_tail", side_effect=OSError("log unavailable")) as tail,
+            patch.object(loom, "stop", side_effect=PermissionError("session locked")) as stop,
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            loom.up({}, "dev", detached=True)
+        self.assertIs(caught.exception, failure)
+        self.assertIn("log unavailable", out.getvalue())
+        self.assertIn("session locked", out.getvalue())
+        tail.assert_called_once_with()
+        stop.assert_called_once_with(state)
+        supervisor.kill.assert_not_called()
+
+    def test_detached_supervisor_cleanup_timeout_preserves_session_timeout(self):
+        supervisor = Mock()
+        supervisor.poll.return_value = None
+        supervisor.wait.side_effect = subprocess.TimeoutExpired("supervisor", 5)
+        with (
+            patch.object(loom, "prepare"),
+            patch.object(loom, "start_background", return_value=supervisor),
+            patch.object(loom.time, "monotonic", side_effect=[0, 21]),
+            patch.object(loom, "log_tail"),
+            patch.object(loom, "say"),
+            self.assertRaisesRegex(RuntimeError, r"后台启动超时，未生成 .*session\.json"),
+        ):
+            loom.up({}, "infra", detached=True)
+        supervisor.kill.assert_called_once_with()
+        supervisor.wait.assert_called_once_with(5)
+
+    def test_check_weaver_breaker_warns_without_blocking_readiness(self):
+        env = config.settings()
+        state = {"names": ["weaver"], "env": env}
+        rows = {"weaver": {"is_running": True, "is_ready": "Ready", "pid": 123}}
+        for breaker in ("OPEN", "HALF_OPEN", "CLOSED", None):
+            info = {"healthy": True}
+            if breaker is not None:
+                info["breaker"] = breaker
+            with (
+                self.subTest(breaker=breaker),
+                patch.object(loom, "processes", return_value=rows),
+                patch.object(loom, "request", return_value=info) as get,
+                patch.object(loom, "say") as say,
+            ):
+                self.assertTrue(loom.check(state, show_ready=True))
+                get.assert_called_once_with(env["WEAVER_API_URL"] + "/health")
+                header, row, *hints = say.call_args_list
+                self.assertIn("HTTP", header.args[0])
+                if breaker in ("CLOSED", None):
+                    self.assertTrue(row.args[0].endswith("OK"))
+                    self.assertFalse(hints)
+                else:
+                    self.assertRegex(row.args[0], r"weaver.*OK.*熔断已锁.*网页复位")
+                    self.assertEqual(len(hints), 1)
+                    message, color = hints[0].args
+                    self.assertEqual(color, 33)
+                    self.assertRegex(message, r"急停.*告警.*熔断锁")
+                    self.assertRegex(message, r"Weaver 网页.*确认安全.*手动复位")
+
     def test_check_collects_once_and_only_prints_complete_table_on_startup(self):
         env = config.settings()
-        names = [config.SIMULATOR, "loom-gateway"]
+        names = [config.SIMULATOR, config.RENDERER, "loom-gateway"]
         state = {"names": names, "env": env}
         rows = {name: {"is_running": True, "is_ready": "Ready", "pid": 123} for name in names}
         with (
@@ -514,10 +978,10 @@ class WorkspaceTests(unittest.TestCase):
             self.assertTrue(loom.check(state, show_ready=True))
             self.assertEqual(get.call_count, 2)
             self.assertEqual(capture.call_args_list, [call(8770, "sentry"), call(8770, "hand")])
-            self.assertEqual(say.call_count, 3)
+            self.assertEqual(say.call_count, 4)
             get.side_effect = TimeoutError("late")
             self.assertFalse(loom.check(state, display=True))
-            self.assertEqual(say.call_count, 6)
+            self.assertEqual(say.call_count, 8)
 
     def test_arena_mobile_link_only_for_lan_and_no_packet_sent(self):
         env = config.settings()
@@ -573,7 +1037,8 @@ class WorkspaceTests(unittest.TestCase):
             for proc in foreign:
                 proc.kill.assert_not_called()
         self.assertEqual(set(loom.MANAGED), {
-            "LOOM_VIRTUAL", "LOOM_GRBL", "LOOM_GATEWAY", "WEAVER_API", "LOOM_ARENA", "LOOM_COMPOSE",
+            "LOOM_VIRTUAL", "LOOM_GRBL", "LOOM_GATEWAY", "WEAVER_API", "MAGIC_CLOTH", "LOOM_ARENA", "LOOM_COMPOSE",
+            "ANDROID_GRPC",
         })
 
     def test_clean_preserves_unknown_listener_and_active_session(self):
@@ -601,6 +1066,7 @@ class WorkspaceTests(unittest.TestCase):
         (self.root / "loom-gateway").mkdir()
         common = {"LOOM_COMPOSE", "LOOM_GATEWAY"}
         virtual = common | {"LOOM_VIRTUAL", "LOOM_GRBL"}
+        weaver = {"WEAVER_API", "MAGIC_CLOTH"}
         with (
             patch.object(loom, "REPOS", self.root),
             patch.object(loom, "has_serve", return_value=True) as serve,
@@ -611,9 +1077,9 @@ class WorkspaceTests(unittest.TestCase):
             patch.object(loom, "listeners", return_value=set()) as listeners,
         ):
             for mode, expected in (
-                ("infra", virtual), ("dev", virtual | {"WEAVER_API"}),
-                ("core", common | {"WEAVER_API"}), ("arena", virtual | {"LOOM_ARENA"}),
-                ("exam", virtual | {"WEAVER_API", "LOOM_ARENA"}),
+                ("infra", virtual), ("dev", virtual | weaver | {"LOOM_ARENA"}),
+                ("core", common | weaver), ("arena", virtual | {"LOOM_ARENA"}),
+                ("exam", virtual | weaver | {"LOOM_ARENA"}),
             ):
                 with self.subTest(mode=mode):
                     serve.reset_mock()
@@ -641,12 +1107,30 @@ class WorkspaceTests(unittest.TestCase):
                 loom.up(env, "infra")
             launch.assert_not_called()
 
+    def test_stop_waits_for_renderer_helpers_after_ports_release(self):
+        state = {"env": config.settings(), "owner": [1, 1], "pc": [2, 2],
+                 "names": [config.SIMULATOR, config.RENDERER]}
+        pc, child = Mock(pid=2), Mock(pid=3)
+        pc.children.return_value = [child]
+        child.is_running.side_effect = [True, False]
+        with (
+            patch.object(loom, "matched", side_effect=[pc, None]),
+            patch.object(loom, "listeners", return_value=set()),
+            patch.object(loom.time, "sleep") as sleep,
+            patch.object(loom, "say"),
+        ):
+            loom.stop(state)
+        pc.children.assert_called_once_with(recursive=True)
+        sleep.assert_called_once_with(.2)
+        child.kill.assert_not_called()
+
     def test_stop_only_clears_matching_session_after_ports_release(self):
-        state = {"env": config.settings(), "owner": [1, 1], "pc": [2, 2], "names": ["loom-gateway"]}
+        state = {"env": config.settings(), "owner": [1, 1], "pc": [2, 2],
+                 "names": ["loom-gateway", "weaver", "magic-cloth"]}
         loom.STATE.write_text(json.dumps(state), "utf8")
         with (
             patch.object(loom, "matched", return_value=None),
-            patch.object(loom, "listeners", return_value={(8760, 222)}) as busy,
+            patch.object(loom, "listeners", return_value={(8760, 222), (8795, 333)}) as busy,
             patch.object(loom, "report"),
             patch.object(loom, "say"),
         ):
@@ -655,6 +1139,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "仍有监听端口"),
             ):
                 loom.stop(state)
+            self.assertIn("MAGIC_CLOTH", busy.call_args.args[1])
             self.assertTrue(loom.STATE.exists())
             busy.return_value = set()
             loom.stop({**state, "owner": [3, 3]})
@@ -662,13 +1147,53 @@ class WorkspaceTests(unittest.TestCase):
             loom.stop(state)
             self.assertFalse(loom.STATE.exists())
 
+    def test_clear_session_retries_until_windows_handle_closes(self):
+        state = {"owner": [1, 1], "pc": [2, 2]}
+        for raw in (json.dumps(state), "{"):
+            with self.subTest(raw=raw):
+                loom.STATE.write_text(raw, "utf8")
+                with (
+                    loom.STATE.open("rb") as held,
+                    patch.object(loom.time, "sleep", side_effect=lambda _: held.close()) as sleep,
+                ):
+                    loom.clear_session(state)
+                sleep.assert_called_once_with(.05)
+                self.assertFalse(loom.STATE.exists())
+
+    def test_clear_session_preserves_replacement_during_retry(self):
+        state = {"owner": [1, 1], "pc": [2, 2]}
+        replacement = {**state, "pc": [3, 3]}
+        loom.STATE.write_text(json.dumps(state), "utf8")
+
+        def replace_session(_):
+            held.close()
+            loom.STATE.write_text(json.dumps(replacement), "utf8")
+
+        with loom.STATE.open("rb") as held, patch.object(loom.time, "sleep", side_effect=replace_session):
+            loom.clear_session(state)
+        self.assertEqual(json.loads(loom.STATE.read_text("utf8")), replacement)
+
+    def test_clear_session_gives_up_if_file_stays_locked(self):
+        state = {"owner": [1, 1], "pc": [2, 2]}
+        loom.STATE.write_text(json.dumps(state), "utf8")
+        with (
+            loom.STATE.open("rb"),
+            patch.object(loom.time, "sleep") as sleep,
+            patch.object(loom, "say") as say,
+        ):
+            loom.clear_session(state)
+        self.assertEqual(sleep.call_args_list, [call(.05)] * 5)
+        self.assertTrue(loom.STATE.exists())
+        say.assert_called_once()
+        self.assertIn("session.json", say.call_args.args[0])
+
     def test_stop_signal_removed_even_when_shutdown_fails(self):
         name = "loom-gateway"
         stop = self.run_dir / f"{name}.stop"
         spec = {name: {"command": [str(loom.EXE[name])]}}
         (self.run_dir / "commands.json").write_text(json.dumps(spec), "utf8")
 
-        def fail_shutdown(*_):
+        def fail_shutdown(*_, **kwargs):
             stop.touch()
             raise OSError("shutdown")
 
@@ -698,7 +1223,7 @@ class WorkspaceTests(unittest.TestCase):
         for browser_mode in ("headless", "headed"):
             with self.subTest(browser_mode=browser_mode):
                 self.graph("infra", False, LOOM_VIRTUAL_BROWSER=browser_mode)
-                browser = json.loads((self.run_dir / "commands.json").read_text("utf8"))[config.SIMULATOR]["browser"]
+                browser = json.loads((self.run_dir / "commands.json").read_text("utf8"))[config.RENDERER]["command"]
                 for flag in required:
                     self.assertIn(flag, browser)
                 feature_flags = [arg for arg in browser if arg.startswith("--disable-features")]
@@ -715,12 +1240,12 @@ class WorkspaceTests(unittest.TestCase):
         browser = Mock(pid=4321)
         browser.poll.return_value = None
         with patch.object(service, "close_windows", return_value=0), patch.object(service, "wait_exit") as wait_exit:
-            service.shutdown(child, browser)
+            service.shutdown(browser, True)
             browser.terminate.assert_called_once_with()
             wait_exit.assert_called_once()
         browser.reset_mock()
         with patch.object(service, "close_windows", return_value=1), patch.object(service, "wait_exit") as wait_exit:
-            service.shutdown(child, browser)
+            service.shutdown(browser, True)
             browser.terminate.assert_not_called()
             wait_exit.assert_called_once()
 
@@ -829,6 +1354,40 @@ class WorkspaceTests(unittest.TestCase):
             orphan.kill.assert_called_once()
             orphan.wait.assert_called_once_with(5)
 
+    def test_clean_only_owns_this_workspaces_cloth_listener(self):
+        self.graph("dev", True)
+        env = config.settings()
+        args = json.loads((self.run_dir / "commands.json").read_text("utf8"))["magic-cloth"]["command"]
+        self.assertIn("MAGIC_CLOTH", loom.MANAGED)
+        self.assertIn("MAGIC_CLOTH", loom.keys(["weaver", "magic-cloth"]))
+        for cmd, owned in (
+            (args, True),
+            ([*args[:-1], str(config.MAGIC_CLOTH / "config/service.yaml")], False),
+            ([str(self.root / "python.exe"), *args[1:]], False),
+            ([*args[:3], "other", *args[4:]], False),
+            ([*args[:1], *args[-3:]], False),
+        ):
+            proc = Mock(pid=42)
+            proc.name.return_value = "python.exe"
+            proc.cmdline.return_value = cmd
+            conn = Mock(status="LISTEN", laddr=Mock(port=8795), pid=42)
+            with (
+                self.subTest(cmd=cmd),
+                patch.object(loom, "current", return_value=None),
+                patch.object(loom.psutil, "process_iter", return_value=[]),
+                patch.object(loom.psutil, "net_connections", side_effect=[[conn], [] if owned else [conn]]),
+                patch.object(loom.psutil, "Process", return_value=proc),
+                patch.object(loom, "say"),
+            ):
+                if owned:
+                    loom.clean(env)
+                    proc.kill.assert_called_once()
+                    proc.wait.assert_called_once_with(5)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "已保留"):
+                        loom.clean(env)
+                    proc.kill.assert_not_called()
+
 
 class ProbeTests(unittest.TestCase):
     def test_snapshot_retries_only_transport_failures(self):
@@ -841,22 +1400,19 @@ class ProbeTests(unittest.TestCase):
                 probe.snapshot(18770)
             get.assert_called_once()
 
-    def test_wait_backend_retries_until_health_200_or_stop(self):
-        child = Mock()
-        child.poll.return_value = None
-        with (
-            patch.dict(service.os.environ, LOOM_VIRTUAL_PORT="18770"),
-            patch.object(service, "get", side_effect=[ConnectionError(), ValueError("503"), ({}, b"")]) as get,
-            patch.object(service.time, "sleep"),
-        ):
-            self.assertTrue(service.wait_backend(child, lambda: False))
-            get.assert_called_with(18770, "/health")
-            self.assertEqual(get.call_count, 3)
-            self.assertFalse(service.wait_backend(child, lambda: True))
-            child.poll.return_value = 1
-            with self.assertRaisesRegex(RuntimeError, "exited"):
-                service.wait_backend(child, lambda: False)
-            self.assertEqual(get.call_count, 3)
+    def test_android_probe_requires_selected_slot_serial_endpoint_and_frame(self):
+        env = {"ANDROID_GRPC_URL": "grpc://127.0.0.1:8554", "ANDROID_ADB_SERIAL": "emulator-5554",
+               "ANDROID_BRIDGE_SLOT": "phone_01"}
+        good = {"slot_id": "phone_01", "adapter_type": "android_emulator", "adapter_connected": True,
+                "adapter_target": env["ANDROID_GRPC_URL"], "adb_serial": env["ANDROID_ADB_SERIAL"]}
+        with patch.object(probe, "get") as get:
+            get.return_value = ({}, json.dumps([good]))
+            self.assertIn("phone_01", probe.android_screen(8770, env))
+            get.assert_called_once_with(8770, "/api/slots")
+            for field in good:
+                get.return_value = ({}, json.dumps([{**good, field: None}]))
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    probe.android_screen(8770, env)
 
     def test_snapshot_exit_codes(self):
         class Camera(BaseHTTPRequestHandler):

@@ -13,45 +13,54 @@ from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import android_bridge
 import psutil
 from config import (
     ARENA,
     CHROME,
+    CLOTH_SERVE,
     CONDA,
     EXE,
     KEYS,
+    MAGIC_CLOTH,
     PC,
     REPOS,
     SIM,
     VIRTUAL_SERVER,
+    WORKSPACE,
     has_serve,
     read,
     render,
     settings,
 )
-from probe import CAMERAS, snapshot
+from probe import CAMERAS, android_screen, snapshot
 from service import (
     HOST,
     LEGACY_SIMULATOR,
     PROBE_ERRORS,
+    RENDERER,
     RUN,
     SIMULATOR,
+    cloth_environment,
     isolate,
     request,
 )
 
 STATE = RUN / "session.json"
-MANAGED = (*KEYS.values(), "LOOM_GRBL", "LOOM_COMPOSE")
+MANAGED = (*dict.fromkeys(KEYS.values()), "LOOM_GRBL", "LOOM_COMPOSE")
 URL_PATHS = {
+    android_bridge.NAME: "",
     SIMULATOR: "/",
+    RENDERER: "/",
     "loom-gateway": "/health",
     "weaver": "/",
+    "magic-cloth": "/health",
     "loom-arena": "/",
 }
 MODES = ("dev", "infra", "core", "arena", "exam")
-ARENA_MODE = ".\\loom.ps1 up -Mode arena -Web"
-EXAM_TIP = "给 Weaver 体检  考场里点「给机器考试」→「旁路录制」。考场只看不碰，网关归 Weaver 用"
-PROBE_TIP = "跑内置压测  考场里点「给机器考试」→「虚拟机柜探针」，或执行 .\\loom.ps1 probe"
+EXAM_TIP = "开考前让 Weaver 保持待命。先关自动巡航，等宏和手控结束，考试期间别同时发指令。"
+PROBE_TIP = "跑内置压测  在考场选「虚拟机柜主动探针」，或执行 .\\loom.ps1 probe"
+BREAKER_TIP = "Weaver 上次急停或告警触发的熔断锁仍生效，请在 Weaver 网页确认安全后手动复位。"
 
 
 def say(message, color=32):
@@ -80,22 +89,32 @@ def report(busy):
             pass
         say(f"{port}  {name}  PID {pid}", 33)
     if hint:
-        say(f"{hint} 被单独打开的考场占着（它会直连网关，容易跟 Weaver 抢控制权）。"
-            "关掉那个考场窗口后用 .\\loom.ps1 up -Mode exam -Web，考场会跟着工作区一起安全开关", 33)
+        say(f"{hint} 被单独打开的考场占着。关掉那个窗口，再用 .\\loom.ps1 up -Web 一起打开", 33)
 
 
 def validate_service(name, path):
     path = Path(path)
-    child_env = os.environ.copy()
+    args = [EXE[name], "validate-config", "--config", path]
+    cwd = path.parent
+    child_env = cloth_environment(validate=True) if name == "magic-cloth" else os.environ.copy()
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if name == "loom-gateway":
+    if name == "weaver":
+        child_env.pop("WEAVER_AUTOSTART", None)  # Validate the rendered scheduler setting.
+    if name == "magic-cloth":
+        # The CLI only has serve. Build the app to validate config, manifest and
+        # installed cloths without entering lifespan or contacting Weaver/ADB.
+        cwd = MAGIC_CLOTH
+        check_app = ("import sys; from service.app import create_app; from service.config import load_config; "
+                     "create_app(load_config(sys.argv[1]))")
+        args = [EXE[name], "-B", "-c", check_app, path.resolve()]
+    elif name == "loom-gateway":
         prefix = EXE[name].parents[1]
         child_env["PATH"] = f"{prefix};{prefix}/Library/bin;{prefix}/Scripts;" + child_env["PATH"]
     result = sp.run(
-        [EXE[name], "validate-config", "--config", path],
+        args,
         check=False,
         timeout=30,
-        cwd=path.parent,
+        cwd=cwd,
         env=child_env,
         capture_output=True,
         text=True,
@@ -113,9 +132,9 @@ def required_files(mode):
     if mode != "core":
         names.append(SIMULATOR)
         paths.extend([CHROME, VIRTUAL_SERVER])
-    if mode in ("dev", "core", "exam"):
+    if mode in (*WORKSPACE, "core"):
         names.append("weaver")
-    if mode in ("arena", "exam"):
+    if mode in (*WORKSPACE, "arena"):
         names.append("loom-arena")
     for name in names:
         paths.append(EXE[name])
@@ -127,13 +146,24 @@ def required_files(mode):
 def select_services(env, mode):
     if mode == "core" and not env.get("LOOM_SERIAL_DEVICE"):
         raise ValueError("真机模式请在 .env 填写 LOOM_SERIAL_DEVICE，例如 COM3")
-    serve = mode in ("dev", "core", "exam") and has_serve()
-    if mode == "exam" and not serve:
-        raise RuntimeError(f"当前 Weaver 没有 serve 命令，没法边干活边考试。只想开考场请用 {ARENA_MODE}")
-    if mode in ("dev", "core") and not serve:
+    serve = mode in (*WORKSPACE, "core") and has_serve()
+    if env["LOOM_ANDROID"] == "1":
+        if not serve or mode not in WORKSPACE or env["MAGIC_CLOTH_ENABLED"] != "1":
+            raise ValueError("-Android 需要默认工作台和魔法布，请用 dev / exam 并设 MAGIC_CLOTH_ENABLED=1")
+        android_bridge.preflight(env)
+    if mode in (*WORKSPACE, "core") and not serve:
+        if env["WEAVER_AUTOSTART"] == "1":
+            raise RuntimeError("当前 Weaver 缺少 serve 命令，无法启动巡航")
         say("当前 CLI 无 weaver serve，跳过 Weaver", 33)
-        if mode == "dev":
-            mode = "infra"
+        if mode in WORKSPACE:
+            mode = "arena"
+    if serve and env["MAGIC_CLOTH_ENABLED"] == "1":
+        paths = [EXE["magic-cloth"], MAGIC_CLOTH / "service/__main__.py",
+                 MAGIC_CLOTH / "service/catalog.yaml", Path(env["MAGIC_CLOTH_CONFIG"])]
+        missing = [str(p) for p in paths if not p.is_file()]
+        if missing:
+            raise RuntimeError("魔法布缺少 " + "、".join(missing)
+                               + "。请补齐文件，或在 .env 设 MAGIC_CLOTH_ENABLED=0 暂时关闭魔法布")
     return mode, serve
 
 
@@ -150,7 +180,7 @@ def doctor(env, mode):
     if mode != "core":
         rack_file = SIM / "config" / ("virtual_rack.yaml" if mode == "infra" else "presets/matrix_8.yaml")
         paths.extend([rack_file, SIM / "config/device_profiles.yaml", SIM / "frontend/dist/index.html"])
-    if mode in ("arena", "exam"):
+    if mode in (*WORKSPACE, "arena"):
         paths.extend([ARENA / "config/arena.yaml", ARENA / "config/probes/naive_round_robin.yaml"])
     optional = REPOS / "loom-eval/.venv/Scripts/loom-eval.exe"
     if not optional.is_file():
@@ -172,10 +202,15 @@ def doctor(env, mode):
         tmp_dir = Path(tmp)
         names = render(env, mode, serve, run_dir=tmp_dir)
         for svc in names:
+            if svc in (android_bridge.NAME, RENDERER):
+                continue
             if svc == SIMULATOR:
                 say(f"OK  {check_manifest(tmp_dir)}")
             validate_service(svc, tmp_dir / f"{svc}.yaml")
-            say(f"OK  {svc} validate-config")
+            if svc == "magic-cloth":
+                say(f"OK  magic-cloth 配置和布匹目录  {env['MAGIC_CLOTH_CONFIG']}")
+            else:
+                say(f"OK  {svc} validate-config")
         sp.run([PC, "-f", tmp_dir / "stack.yaml", "--disable-dotenv", "--dry-run",
                 "--log-file", tmp_dir / "validate.log"], check=True, timeout=15)
     checked = keys(names)
@@ -238,20 +273,44 @@ def service_url(name, env):
     return env[KEYS[name] + "_URL"] + URL_PATHS[name]
 
 
-def health(name, env):
-    url = env[KEYS[name] + "_URL"]
-    info = request(url + "/health")
-    if not (info.get("healthy") if name == "weaver" else info.get("status") == "ok"):
-        raise ValueError(str(info))
-    if name == SIMULATOR:
-        if info["grbl_port"] != int(env["LOOM_GRBL_PORT"]):
-            raise ValueError("GRBL port mismatch")
+def standby(info):
+    return (info.get("healthy") is True and info.get("standby") is True
+            and info.get("auto_cruise_enabled") is False and info.get("breaker", "CLOSED") == "CLOSED")
+
+
+def health(name, env, info=None):
+    if name == android_bridge.NAME:
+        if not android_bridge.ready(env):
+            raise ValueError("等待安卓开机、gRPC 和魔法布安装")
+        return f"OK ({env['ANDROID_ADB_SERIAL']} → {env['ANDROID_BRIDGE_SLOT']})", None
+    if name == RENDERER:
         port = int(env["LOOM_VIRTUAL_PORT"])
-        return "OK " + ", ".join(snapshot(port, cam) for cam in CAMERAS)
-    return "OK"
+        frames = [snapshot(port, cam) for cam in CAMERAS]
+        if env.get("LOOM_ANDROID") == "1":
+            frames.append(android_screen(port, env))
+        return "OK " + ", ".join(frames), None
+    url = env[KEYS[name] + "_URL"]
+    if info is None:
+        info = request(url + "/health")
+    if not (info.get("healthy") if name == "weaver" else info.get("status") == "ok"):
+        raise ValueError(f"/health {info}")
+    if name == "weaver" and info.get("breaker", "CLOSED") != "CLOSED":
+        return "OK (熔断已锁，请在网页复位)", BREAKER_TIP
+    if name == "weaver" and "standby" in info:
+        if standby(info):
+            return "OK (待命，自动巡航已关)", None
+        return ("OK (自动巡航中)" if info.get("auto_cruise_enabled") else "OK (未待命)"), None
+    if name == "magic-cloth":
+        registered = info["weaver_registered"] is True
+        status = "registered" if registered else "registering"
+        warning = None if registered else "魔法布还没连上 Weaver，正在自动重试"
+        return f"OK ({info['cloth_count']} cloths, {status})", warning
+    if name == SIMULATOR and info["grbl_port"] != int(env["LOOM_GRBL_PORT"]):
+        raise ValueError(f"GRBL port mismatch (预期 {env['LOOM_GRBL_PORT']})，/health {info}")
+    return "OK", None
 
 
-def check(state, display=False, *, show_ready=False):
+def check(state, display=False, *, show_ready=False, require_standby=False):
     env = state["env"]
     rows = processes(env)
     services = [(name, rows.get(name, {})) for name in state["names"]]
@@ -264,22 +323,37 @@ def check(state, display=False, *, show_ready=False):
             return False
     ok = True
     results = []
+    warnings = []
+    weaver = {}
     for name, row in services:
         running = row.get("is_running")
         ready = running and row.get("is_ready") == "Ready"
         try:
-            result = health(name, env)
+            if name == "weaver":
+                weaver = request(env["WEAVER_API_URL"] + "/health")
+                if require_standby and not standby(weaver):
+                    raise RuntimeError("Weaver 还没有待命，暂时不能开考。" + EXAM_TIP)
+                result, warning = health(name, env, weaver)
+            else:
+                result, warning = health(name, env)
+            if warning:
+                warnings.append(warning)
         except PROBE_ERRORS as exc:
-            result, ready = str(exc), False
+            result, ready = str(exc) or type(exc).__name__, False
         ok &= bool(ready)
         results.append((name, row, ready, result))
     if display or (show_ready and ok):
-        say(f"{'SERVICE':19} {'PORT':6} {'URL':30} {'PID':7} {'PROBE':10} HTTP", 36)
+        label = "HTTP / ADB" if android_bridge.NAME in state["names"] else "HTTP"
+        say(f"{'SERVICE':19} {'PORT':6} {'URL':30} {'PID':7} {'PROBE':10} {label}", 36)
         for name, row, ready, result in results:
             port = env[KEYS[name] + "_PORT"]
             pid = row.get("pid") if row.get("is_running") else "DOWN"
             say(f"{name:19} {port:6} {service_url(name, env):30} "
                 f"{pid!s:7} {row.get('is_ready','-'):10} {result}", 32 if ready else 31)
+        for warning in warnings:
+            say(warning, 33)
+        if show_ready and ok and "loom-arena" in state["names"] and standby(weaver):
+            say("全栈已静默待命，等待你的指令。机械臂不会自己动。", 36)
     return ok
 
 
@@ -297,8 +371,8 @@ def lan_ipv4():
 
 def show_web(state, web=False):
     names, env = state["names"], state["env"]
-    # 考场放最后打开，浏览器停在考场首页。
-    pages = [(title, app) for title, app in (("Weaver 控制台", "weaver"), ("考场控制台", "loom-arena"))
+    pages = [(title, app) for title, app in (("Weaver 控制台", "weaver"), ("考场控制台", "loom-arena"),
+                                           ("3D 舞台", SIMULATOR))
              if app in names]
     for title, app in pages:
         say(f"{title}  {service_url(app, env)}", 36)
@@ -311,36 +385,28 @@ def show_web(state, web=False):
                 "  （考场「录真人标准卷」里也能直接扫码）", 36)
         else:
             say("没找到局域网地址，请确认电脑连着 Wi-Fi 或网线", 33)
-    if web:
-        for _, app in pages:
-            try:
-                os.startfile(service_url(app, env))
-            except OSError:
-                say("浏览器打开失败，请手动访问上面的网址", 33)
-                break
+    if web and pages and pages[0][1] != SIMULATOR:
+        try:
+            os.startfile(service_url(pages[0][1], env))
+        except OSError:
+            say("浏览器打开失败，请手动访问上面的网址", 33)
 
 
 def keys(names):
-    return [KEYS[n] for n in names] + ["LOOM_COMPOSE"] + (["LOOM_GRBL"] if SIMULATOR in names else [])
+    return list(dict.fromkeys(KEYS[n] for n in names)) + ["LOOM_COMPOSE"] + (["LOOM_GRBL"] if SIMULATOR in names else [])
 
 
 def probe(state, options):
     names = state["names"] if state else []
-    if "weaver" in names:
-        # 两个调度器同时往 :8760 发动作会互相打断（网关回 409），这里直接拦下。
-        raise RuntimeError("Weaver 正在用网关干活，内置压测会跟它抢控制权。"
-                           "给 Weaver 体检请在考场网页点「给机器考试」→「旁路录制」；"
-                           f"非要跑内置压测，先 .\\loom.ps1 down 再 {ARENA_MODE}")
     if "loom-arena" not in names:
-        raise RuntimeError(f"考场还没开。请先执行 {ARENA_MODE}")
-    if not check(state):
+        raise RuntimeError("考场还没开。请先执行 .\\loom.ps1 up -Web")
+    if not check(state, require_standby=True):
         raise RuntimeError("考场还没准备好，请先看 .\\loom.ps1 status")
     args = [EXE["loom-arena"], "probe", "--config", RUN / "loom-arena.yaml", *options]
-    sys.exit(sp.run(args, cwd=ARENA, check=False).returncode)
+    sys.exit(sp.run(args, cwd=RUN, check=False).returncode)
 
 
-def clear_session(state):
-    # A concurrent up may already have published a different session.
+def clear_session_once(state):
     try:
         saved = json.loads(STATE.read_text("utf8"))
         if saved["owner"] == state["owner"] and saved["pc"] == state["pc"]:
@@ -351,16 +417,38 @@ def clear_session(state):
         STATE.unlink(missing_ok=True)
 
 
+def clear_session(state):
+    # Windows may keep the file open briefly. Recheck ownership after each wait
+    # in case a concurrent up has already published a different session.
+    for attempt in range(6):
+        if attempt:
+            time.sleep(.05)
+        try:
+            clear_session_once(state)
+            return
+        except PermissionError:
+            continue
+    say("无法删除 .runtime/session.json，文件可能仍被占用，已保留", 33)
+
+
 def stop(state):
     env = state["env"]
     pc = matched(state["pc"], str(RUN / "stack.yaml"))
     owner = matched(state["owner"], str(Path(__file__).resolve()))
+    children = []
     if pc:
-        # /project/stop waits for ordered shutdown, which takes longer than a health check.
-        deadline = time.monotonic() + 38
+        # Chrome GPU helpers and QEMU can outlive their listening sockets on Windows.
+        # Remember process identities before shutdown, never match by name alone.
+        try:
+            children = pc.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        # Allow the renderer and optional emulator to close after the apps and gateway.
+        timeout = 52 + (20 if android_bridge.NAME in state["names"] else 0)
+        deadline = time.monotonic() + timeout + 6
         if (int(env["LOOM_COMPOSE_PORT"]), pc.pid) in listeners(env, ["LOOM_COMPOSE"]):
             try:
-                request(env["LOOM_COMPOSE_URL"] + "/project/stop", "POST", timeout=32)
+                request(env["LOOM_COMPOSE_URL"] + "/project/stop", "POST", timeout=timeout)
             except PROBE_ERRORS as exc:
                 say(f"停止请求失败，等待编排进程退出。{exc}", 33)
         try:
@@ -381,6 +469,11 @@ def stop(state):
             report(busy)
             raise RuntimeError("仍有监听端口，已保留，请检查 clean-ports")
         time.sleep(.15)
+    deadline = time.monotonic() + 30
+    while children := [proc for proc in children if proc.is_running()]:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"仍在退出的工作区进程 PID {[proc.pid for proc in children]}")
+        time.sleep(.2)
     clear_session(state)
     say("已停止，编排端口均已释放")
 
@@ -408,6 +501,7 @@ def clean(env):
                 proc.wait(5)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
+    android_bridge.clean(env)
     for port, pid in listeners(env, MANAGED):
         try:
             proc = psutil.Process(pid)
@@ -421,9 +515,15 @@ def clean(env):
                 if name == SIMULATOR:
                     allowed.add(int(env["LOOM_GRBL_PORT"]))
                     configs.add(norm_path(RUN / f"{LEGACY_SIMULATOR}.yaml"))
-                service_cmd = norm_path(exe) in norm_args and args[-3:-1] == ["serve", "--config"]
-                if name == SIMULATOR and args[-3] == "-B" and norm_args[-2] == virtual_server:
+                if name == "magic-cloth":
+                    # The venv launcher keeps its full path in argv[0] even when
+                    # the listening process is the base interpreter.
+                    service_cmd = (Path(args[0]).is_absolute() and norm_args[0] == norm_path(exe)
+                                   and tuple(args[1:-1]) == CLOTH_SERVE and Path(args[-1]).is_absolute())
+                elif name == SIMULATOR and args[-3] == "-B" and norm_args[-2] == virtual_server:
                     service_cmd = True
+                else:
+                    service_cmd = norm_path(exe) in norm_args and args[-3:-1] == ["serve", "--config"]
                 if (port in allowed and service_cmd
                         and norm_args[-1] in configs
                         and proc.name().lower() in (exe.name.lower(), "python.exe")):
@@ -446,6 +546,10 @@ def start_compose(background):
     isolate()
     env, names = json.loads((RUN / "launch.json").read_text("utf8"))
     os.environ.update(env)
+    if android_bridge.NAME in names:
+        os.environ["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"]
+        tools = Path(env["ANDROID_SDK_ROOT"]) / "platform-tools"
+        os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
     # The exec probe uses a simple executable name even when Python lives under a path with spaces.
     os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
     args = [PC, "up", "-f", str(RUN / "stack.yaml"), "--disable-dotenv",
@@ -501,14 +605,18 @@ def prepare(env, mode, ui, web):
     names = render(env, mode, serve)
     if SIMULATOR in names:
         check_manifest(RUN)
-    if mode in ("arena", "exam"):
-        validate_service("loom-arena", RUN / "loom-arena.yaml")
+    for svc in ("loom-arena", "magic-cloth"):
+        if svc in names:
+            validate_service(svc, RUN / f"{svc}.yaml")
     busy = listeners(env, keys(names))
     if busy:
         report(busy)
         raise RuntimeError("端口冲突，请调整 .env 或检查 clean-ports")
+    if android_bridge.NAME in names:
+        android_bridge.start_adb(env)
     say(f"{mode}  {' + '.join(names)}", 36)
     (RUN / "launch.json").write_text(json.dumps([env, names]), "utf8")
+    return names
 
 
 def start_background():
@@ -541,18 +649,22 @@ def wait_session(supervisor):
 
 
 def wait_ready(supervisor, state):
-    deadline = time.monotonic() + 240
-    reason = "服务尚未就绪"
+    deadline = time.monotonic() + (480 if android_bridge.NAME in state["names"] else 240)
     while True:
         ensure_running(supervisor)
         try:
             if check(state, show_ready=True):
                 ensure_running(supervisor)
                 return
+            reason = "服务尚未就绪"
         except PROBE_ERRORS as exc:
             reason = str(exc)
         if time.monotonic() >= deadline:
             ensure_running(supervisor)
+            try:
+                check(state, display=True)
+            except PROBE_ERRORS as exc:
+                say(f"无法获取启动诊断状态，{exc}", 33)
             raise RuntimeError(f"后台启动超时，{reason}")
         time.sleep(.4)
 
@@ -567,15 +679,26 @@ def log_tail():
         say(f"无法读取 .runtime/stack.log，{exc}", 33)
 
 
+@contextmanager
+def startup_cleanup_step(action):
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - Preserve the original startup error across all cleanup steps.
+        say(f"{action}失败，{exc}", 33)
+
+
 def up(env, mode, *, ui=False, detached=False, web=False):
     supervisor = None
     try:
         with startup_lock():
-            prepare(env, mode, ui, web)
+            names = prepare(env, mode, ui, web)
             if detached:
                 supervisor = start_background()
                 state = wait_session(supervisor)
             else:
+                if "weaver" in names and "loom-arena" in names:
+                    say("将启动自动巡航。" if env["WEAVER_AUTOSTART"] == "1" else "默认静默待命，机械臂不会自己动。", 36)
+                    say(EXAM_TIP, 36)
                 child, state = start_compose(False)
         if not detached:
             return supervise(child, state)
@@ -583,13 +706,15 @@ def up(env, mode, *, ui=False, detached=False, web=False):
         show_web(state, web)
     except BaseException:
         if supervisor is not None:
-            log_tail()
-            state = current()
-            if state and state["owner"][0] == supervisor.pid:
-                stop(state)
-            elif supervisor.poll() is None:
-                supervisor.kill()
-                supervisor.wait(5)
+            with startup_cleanup_step("输出启动日志"):
+                log_tail()
+            with startup_cleanup_step("清理后台进程"):
+                state = current()
+                if state and state["owner"][0] == supervisor.pid:
+                    stop(state)
+                elif supervisor.poll() is None:
+                    supervisor.kill()
+                    supervisor.wait(5)
         raise
 
 
@@ -601,6 +726,9 @@ def parse_args(argv=None):
     up_cmd = commands.add_parser("up", help="启动服务", allow_abbrev=False)
     for cmd in (doctor_cmd, up_cmd):
         cmd.add_argument("mode", nargs="?", choices=MODES, default="dev")
+        cmd.add_argument("--android", action="store_true", help="连接本机安卓模拟器")
+        cmd.add_argument("--android-slot", help="指定安卓机位，默认 phone_01")
+    up_cmd.add_argument("--auto-run", action="store_true", help="启动后立即开启 Weaver 自动巡航")
     up_cmd.add_argument("--ui", action="store_true", help="显示 3D 窗口")
     up_cmd.add_argument("--detached", action="store_true", help="后台运行")
     status = commands.add_parser("status", help="查看状态", allow_abbrev=False)
@@ -608,13 +736,20 @@ def parse_args(argv=None):
         cmd.add_argument("--web", action="store_true", help="打开网页")
     commands.add_parser("down", help="停止服务")
     commands.add_parser("clean-ports", help="清理本工作区残留进程")
-    probe_cmd = commands.add_parser("probe", help="跑内置压测（只在 arena 模式，考场亲自操作虚拟手机）", allow_abbrev=False)
+    probe_cmd = commands.add_parser("probe", help="在 Weaver 待命或只开考场时跑内置压测", allow_abbrev=False)
     probe_cmd.add_argument("--actions-per-slot", type=int)
     probe_cmd.add_argument("--strategy")
     probe_cmd.add_argument("--baseline")
     commands.add_parser("_host")
     args = parser.parse_args(argv)
+    if args.action in ("up", "doctor"):
+        if args.android_slot and not args.android:
+            parser.error("--android-slot 请与 --android 一起使用")
+        if args.android and args.mode not in WORKSPACE:
+            parser.error("--android 请用默认工作台（dev / exam）")
     if args.action == "up":
+        if args.auto_run and args.mode not in WORKSPACE:
+            up_cmd.error("--auto-run 请用默认工作台（dev / exam）")
         if args.mode == "core" and args.ui:
             up_cmd.error("真机模式没有 3D 窗口，请去掉 --ui")
         if args.mode == "infra" and args.web:
@@ -633,10 +768,12 @@ def main(argv=None):
                       NO_PROXY="127.0.0.1,localhost")
     if args.action == "_host":
         supervise(*start_compose(True))
-    elif args.action == "doctor":
-        doctor(settings(), args.mode)
-    elif args.action == "up":
-        up(settings(), args.mode, ui=args.ui, detached=args.detached or args.web, web=args.web)
+    elif args.action in ("doctor", "up"):
+        env = settings(android=args.android, android_slot=args.android_slot, auto_run=getattr(args, "auto_run", False))
+        if args.action == "doctor":
+            doctor(env, args.mode)
+        else:
+            up(env, args.mode, ui=args.ui, detached=args.detached or args.web, web=args.web)
     elif args.action == "probe":
         options = []
         if args.actions_per_slot is not None:

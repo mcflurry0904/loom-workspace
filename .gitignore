@@ -1,6 +1,7 @@
 .runtime/
 .env
 .env.local
+magic-cloth.local.yaml
 *.log
 __pycache__/
 .ruff_cache/

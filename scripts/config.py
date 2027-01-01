@@ -1,4 +1,3 @@
-import copy
 import json
 import os
 import re
@@ -7,29 +6,37 @@ import subprocess as sp
 import sys
 from pathlib import Path
 
+import android_bridge
 import yaml
-from service import HOST, ROOT, RUN, SIMULATOR
+from service import HOST, RENDERER, ROOT, RUN, SIMULATOR
 
 REPOS = ROOT.parent
 SIM = REPOS / SIMULATOR
 GW = REPOS / "loom-gateway"
 WEAVER = REPOS / "weaver"
+MAGIC_CLOTH = REPOS / "magic-cloth"
+CLOTH_SERVE = ("-B", "-m", "service", "serve", "--config")
 ARENA = REPOS / "loom-arena"
-CONDA = Path.home() / "miniconda3/envs/loom-motion"
+CONDA = Path.home() / "miniconda3/envs/loom"
 VIRTUAL_SERVER = ROOT / "scripts/virtual_server.py"
 PC = shutil.which("process-compose.exe") or str(Path.home() / ".local/bin/process-compose.exe")
 EXE = {
     SIMULATOR: SIM / "backend/.venv/Scripts/virtual-loom.exe",
     "loom-gateway": CONDA / "Scripts/loom-gateway.exe",
     "weaver": WEAVER / ".venv/Scripts/weaver.exe",
+    "magic-cloth": MAGIC_CLOTH / "pipeline/.venv/Scripts/python.exe",
     "loom-arena": ARENA / ".venv/Scripts/loom-arena.exe",
 }
 KEYS = {
+    android_bridge.NAME: "ANDROID_GRPC",
     SIMULATOR: "LOOM_VIRTUAL",
+    RENDERER: "LOOM_VIRTUAL",
     "loom-gateway": "LOOM_GATEWAY",
     "weaver": "WEAVER_API",
+    "magic-cloth": "MAGIC_CLOTH",
     "loom-arena": "LOOM_ARENA",
 }
+WORKSPACE = ("dev", "exam")
 
 
 def find_chrome():
@@ -68,7 +75,7 @@ def resolve_path(value, src_dir, config_dir, repo_dir):
     return (base / path).resolve()
 
 
-def settings():
+def settings(*, android=False, android_slot=None, auto_run=False):
     env = {}
     lines = {}
     env_file = ROOT / ".env"
@@ -88,13 +95,28 @@ def settings():
             raise ValueError(f".env 第 {number} 行请写成 变量名=值，当前是 {line!r}")
         env[key] = value.strip().strip("\"'")
         lines[key] = number
-    # Existing local .env files predate Arena. Keep their Weaver port intact.
+    # Older .env files predate Arena and Magic Cloth.
     env.setdefault("LOOM_ARENA_PORT", "8791")
     env.setdefault("LOOM_ARENA_HOST", HOST)
+    env.setdefault("MAGIC_CLOTH_PORT", "8795")
+    env.setdefault("ANDROID_SDK_ROOT", r"C:\Android\Sdk")
+    env.setdefault("ANDROID_AVD_NAME", "magic_cloth_api35")
+    env.setdefault("ANDROID_GRPC_PORT", "8554")
+    env.setdefault("ANDROID_ADB_SERIAL", "emulator-5554")
+    env.setdefault("ANDROID_BRIDGE_SLOT", "phone_01")
+    env.setdefault("MAGIC_CLOTH_APK_PATH", r"..\magic-cloth\workspace\builds\magic-cloth-x86_64.apk")
+    # Only an explicit switch on this launch may start cruising or boot a device.
+    env["WEAVER_AUTOSTART"] = "1" if auto_run else "0"
+    env["LOOM_ANDROID"] = "1" if android else "0"
+    if android_slot:
+        env["ANDROID_BRIDGE_SLOT"] = android_slot
+    if env.setdefault("MAGIC_CLOTH_ENABLED", "1") not in ("0", "1"):
+        raise ValueError("MAGIC_CLOTH_ENABLED = 1 / 0")
     if env["LOOM_ARENA_HOST"] not in (HOST, "0.0.0.0"):
         raise ValueError("LOOM_ARENA_HOST = 127.0.0.1 / 0.0.0.0")
     ports = {}
-    for key in [*KEYS.values(), "LOOM_GRBL", "LOOM_COMPOSE", "LOOM_EVAL", "LOOM_CAMERA"]:
+    endpoints = dict.fromkeys(KEYS.values())  # Renderer shares the 3D server.
+    for key in [*endpoints, "LOOM_GRBL", "LOOM_COMPOSE", "LOOM_EVAL", "LOOM_CAMERA"]:
         name = key + "_PORT"
         if name not in env:
             raise ValueError(f".env 缺少端口 {name}")
@@ -119,12 +141,21 @@ def settings():
         if "${" in value:
             raise ValueError(f".env 第 {number} 行 {name} 变量引用格式错误，请写成 ${{变量名}}")
         env[name] = value
-    for key in [*KEYS.values(), "LOOM_COMPOSE"]:
+    for key in [*endpoints, "LOOM_COMPOSE"]:
         name = key + "_URL"
-        url = f"http://{HOST}:{env[key + '_PORT']}"
-        if env.get(name, url) != url:
+        scheme = "grpc" if key == "ANDROID_GRPC" else "http"
+        url = f"{scheme}://{HOST}:{env[key + '_PORT']}"
+        if env.setdefault(name, url) != url:
             raise ValueError(f".env {name} 应为 {url}")
-        env[name] = url
+    source = env.get("MAGIC_CLOTH_CONFIG") or MAGIC_CLOTH / "config/service.yaml"
+    env["MAGIC_CLOTH_CONFIG"] = str((ROOT / Path(source).expanduser()).resolve())
+    for key in ("ANDROID_SDK_ROOT", "MAGIC_CLOTH_APK_PATH"):
+        env[key] = str((ROOT / Path(env[key]).expanduser()).resolve())
+    if android:
+        console = android_bridge.validate(env)
+        for port in (console, console + 1):
+            if port in ports:
+                raise ValueError(f"ANDROID_ADB_SERIAL 与 {ports[port]} 端口重复 {port}")
     if env.setdefault("LOOM_VIRTUAL_BROWSER", "headless") not in ("headless", "headed"):
         raise ValueError("LOOM_VIRTUAL_BROWSER = headless / headed")
     env.setdefault("LOOM_COG_TWIN_DIR", os.environ.get("LOOM_COG_TWIN_DIR", ""))
@@ -150,15 +181,34 @@ def save(path, obj):
     path.write_text(yaml.safe_dump(obj, allow_unicode=True, sort_keys=False), "utf8")
 
 
-# exam 模式下考场的“网关”指回考场自己的一个空路径：内置压测在发出第一个动作前就会失败，
-# 旁路录制则自动改从 3D 舞台读取手机布局。这样考场永远碰不到 Weaver 正在用的 :8760。
-READONLY_GATEWAY = "/weaver-owns-gateway"
+def cloth_config(env, slots):
+    source = Path(env["MAGIC_CLOTH_CONFIG"])
+    try:
+        cfg = read(source)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"魔法布配置读取失败，请检查 MAGIC_CLOTH_CONFIG 和 {source}，{exc}") from exc
+    if cfg is None:
+        cfg = {}
+    if not isinstance(cfg, dict):
+        raise TypeError(f"魔法布配置 {source} 应为 YAML 键值表")
+    cfg.update(host=HOST, port=int(env["MAGIC_CLOTH_PORT"]),
+               base_url=env["MAGIC_CLOTH_URL"], weaver_url=env["WEAVER_API_URL"])
+    if env["LOOM_ANDROID"] == "1":
+        bindings = {s["slot_id"]: {"backend": "mock"} for s in slots}
+        bindings[env["ANDROID_BRIDGE_SLOT"]] = {
+            "backend": "adb", "serial": env["ANDROID_ADB_SERIAL"], "package": android_bridge.PACKAGE,
+        }
+        cfg["slot_bindings"] = bindings
+    return cfg
 
 
-def arena_config(env, rack, *, watch=False):
-    cfg = {
+def arena_config(env, rack, target):
+    # Arena resolves relative data paths against base_config, in the sibling repo.
+    data = (target / "arena").resolve()
+    return {
         "base_config": str(ARENA / "config/arena.yaml"),
-        "arena": {"host": env["LOOM_ARENA_HOST"], "port": int(env["LOOM_ARENA_PORT"])},
+        "arena": {"host": env["LOOM_ARENA_HOST"], "port": int(env["LOOM_ARENA_PORT"]),
+                  "db_path": str(data / "loom_arena.sqlite3"), "artifacts_dir": str(data / "artifacts")},
         "gateway": {"base_url": env["LOOM_GATEWAY_URL"]},
         "virtual_stage": {
             "http_base_url": env["LOOM_VIRTUAL_URL"],
@@ -170,10 +220,6 @@ def arena_config(env, rack, *, watch=False):
             "actions_per_slot": 24,
         },
     }
-    if watch:
-        cfg["gateway"] = {"base_url": env["LOOM_ARENA_URL"] + READONLY_GATEWAY, "rack_id": "readonly"}
-        cfg["probe"]["mode"] = "sim_local"
-    return cfg
 
 
 def render(env, mode, serve, run_dir=None):
@@ -188,24 +234,48 @@ def render(env, mode, serve, run_dir=None):
     core = mode == "core"
     commands = {}
     headless = env["LOOM_VIRTUAL_BROWSER"] == "headless"
-    arena = mode == "arena"
-    exam = mode == "exam"
-    matrix = mode in ("dev", "exam") and serve
+    matrix = mode in WORKSPACE and serve
+    android = env["LOOM_ANDROID"] == "1"
+    slots = []
+    if android:
+        if not matrix or env["MAGIC_CLOTH_ENABLED"] != "1":
+            raise ValueError("-Android 需要默认工作台和魔法布，请用 dev / exam 并设 MAGIC_CLOTH_ENABLED=1")
+        commands[android_bridge.NAME] = {"command": android_bridge.command(env)}
+        services[SIMULATOR]["depends_on"] = {android_bridge.NAME: {"condition": "process_healthy"}}
+    else:
+        del services[android_bridge.NAME]
+    if not matrix and mode != "arena":
+        del services["loom-arena"]
 
     def add(name, cfg):
         path = target / (name + ".yaml")
         save(path, cfg)
         if name == SIMULATOR:
             args = [str(EXE[name].with_name("python.exe")), "-B", str(VIRTUAL_SERVER), str(path)]
+        elif name == "magic-cloth":
+            args = [str(EXE[name]), *CLOTH_SERVE, str(path.resolve())]
         else:
             args = [str(EXE[name]), "serve", "--config", str(path)]
         commands[name] = {"command": args}
 
     if core:
-        del services[SIMULATOR], services["loom-gateway"]["depends_on"]
+        del services[SIMULATOR], services[RENDERER], services["loom-gateway"]["depends_on"]
     else:
-        rack_src = SIM / "config" / ("presets/matrix_8.yaml" if mode in ("dev", "arena", "exam") else "virtual_rack.yaml")
+        rack_src = SIM / "config" / ("presets/matrix_8.yaml" if mode in (*WORKSPACE, "arena") else "virtual_rack.yaml")
         rack = read(rack_src)
+        slots = rack["slots"]
+        if android:
+            selected = env["ANDROID_BRIDGE_SLOT"]
+            if selected not in {s["slot_id"] for s in slots}:
+                raise ValueError(f"3D 舞台没有机位 {selected}，请检查 -AndroidSlot 或 ANDROID_BRIDGE_SLOT")
+            for slot in slots:
+                if slot["slot_id"] == selected:
+                    slot.update(adapter_type="android_emulator", adapter_target=env["ANDROID_GRPC_URL"],
+                                adb_serial=env["ANDROID_ADB_SERIAL"])
+                else:
+                    slot.update(adapter_type="web_mock")
+                    slot.pop("adapter_target", None)
+                    slot.pop("adb_serial", None)
         sim_bases = (rack_src.parent, SIM / "config", SIM)
         rack["machine_config"] = str(resolve_path(rack.get("machine_config", "config/machine.yaml"), *sim_bases))
         twin = env.get("LOOM_COG_TWIN_DIR") or rack.get("cog_twin_dir") or REPOS / "loom-cog/dist/twin"
@@ -222,37 +292,23 @@ def render(env, mode, serve, run_dir=None):
         rack["server"].update(http_port=port("LOOM_VIRTUAL"), grbl_tcp_port=port("LOOM_GRBL"))
         if matrix:
             # 在渲染器首帧之前准备画面，避免上滑策略落在默认靶纸上。
-            services[SIMULATOR]["entrypoint"].append("--matrix")
+            services[RENDERER]["entrypoint"].append("--matrix")
             if headless:
                 rack["cameras"]["sentry"]["fps"] = 2
                 rack["cameras"]["hand"]["fps"] = 4
         add(SIMULATOR, rack)
         size = "480,320" if matrix else "800,600"
         flags = ["--headless=new", f"--window-size={size}"] if headless else []
-        commands[SIMULATOR]["browser"] = [
+        commands[RENDERER] = {"command": [
             str(CHROME), *flags, "--no-first-run", "--no-default-browser-check",
             "--disable-background-mode", "--disable-background-networking",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
             "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
             f"--user-data-dir={target / 'chrome-profile'}",
-            env["LOOM_VIRTUAL_URL"] + "/"]
-        if arena:
-            # 只开考场（不开 Weaver）：网关空闲，可录标准卷也可跑内置压测。
-            app = services.pop("weaver")
-            app["entrypoint"][-1] = "loom-arena"
-            app["readiness_probe"]["http_get"]["port"] = port("LOOM_ARENA")
-            app["shutdown"]["command"] = "echo stop > .runtime/loom-arena.stop"
-            services["loom-arena"] = app
-            add("loom-arena", arena_config(env, rack))
-        elif exam and serve:
-            # 边干活边考试：考场只旁路读 3D 舞台，不连 8760 网关，与 Weaver 同级启动和关闭。
-            app = copy.deepcopy(services["weaver"])
-            app["entrypoint"][-1] = "loom-arena"
-            app["readiness_probe"]["http_get"]["port"] = port("LOOM_ARENA")
-            app["shutdown"]["command"] = "echo stop > .runtime/loom-arena.stop"
-            services["loom-arena"] = app
-            add("loom-arena", arena_config(env, rack, watch=True))
+            env["LOOM_VIRTUAL_URL"] + "/"]}
+        if "loom-arena" in services:
+            add("loom-arena", arena_config(env, rack, target))
 
     preset = GW / "config/presets" / ("hardware.yaml" if core else "virtual.yaml")
     gateway = read(preset)
@@ -272,18 +328,26 @@ def render(env, mode, serve, run_dir=None):
             rack["virtual"].update(daemon_base_url=env["LOOM_VIRTUAL_URL"],
                                    grbl_socket_url=f"socket://{HOST}:{port('LOOM_GRBL')}")
     add("loom-gateway", gateway)
-    if serve and mode in ("dev", "core", "exam"):
+    if serve and mode in (*WORKSPACE, "core"):
         weaver = read(WEAVER / "config" / ("weaver.yaml" if core else "presets/virtual.yaml"))
         weaver.update(gateway_url=env["LOOM_GATEWAY_URL"], artifacts=str((target / "artifacts").resolve()))
         if matrix and headless:
             # 等待新帧的时限与图像本身的有效期分开控制。
             weaver.update(frame_timeout_s=25, max_age_ms=2000, poll_ms=75)
         weaver.setdefault("api", {})["port"] = port("WEAVER_API")
+        weaver.setdefault("scheduler", {})["autostart"] = env["WEAVER_AUTOSTART"] == "1"
         db = target / ("hardware.db" if core else "artifacts/weaver.db")
         weaver.setdefault("storage", {})["path"] = str(db.resolve())
         add("weaver", weaver)
-    elif not arena:
+    else:
         del services["weaver"]
+    if "weaver" in services and env["MAGIC_CLOTH_ENABLED"] == "1":
+        add("magic-cloth", cloth_config(env, slots))
+        # service.catalog locates catalog.yaml and app/src/cloths from its own __file__.
+        # Only the child changes directory. The wrapper still handles .runtime/*.stop here.
+        commands["magic-cloth"]["cwd"] = str(MAGIC_CLOTH)
+    else:
+        del services["magic-cloth"]
     for service in services.values():
         service["working_dir"] = str(ROOT)
         service["entrypoint"][0] = sys.executable

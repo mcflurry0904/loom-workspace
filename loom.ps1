@@ -3,6 +3,7 @@
     [ValidateSet('doctor','up','status','down','clean-ports','probe')] [string]$Action,
     [ValidateSet('infra','dev','core','arena','exam')] [string]$Mode,
     [switch]$UI, [switch]$Detached, [switch]$Web,
+    [switch]$AutoRun, [switch]$Android, [string]$AndroidSlot,
     [ValidateRange(1,2147483647)] [int]$ActionsPerSlot,
     [string]$Strategy, [string]$Baseline
 )
@@ -12,6 +13,9 @@ function Stop-LoomArgumentError([string]$Message) {
     exit 2
 }
 if ($Mode -and $Action -notin @('doctor','up')) { Stop-LoomArgumentError '-Mode 只能配合 doctor 或 up 使用' }
+if ($AutoRun -and $Action -ne 'up') { Stop-LoomArgumentError '-AutoRun 只能配合 up 使用' }
+if ($Android -and $Action -notin @('doctor','up')) { Stop-LoomArgumentError '-Android 只能配合 doctor 或 up 使用' }
+if ($AndroidSlot -and !$Android) { Stop-LoomArgumentError '-AndroidSlot 请和 -Android 一起用' }
 if ($UI -and $Action -ne 'up') { Stop-LoomArgumentError '-UI 只能配合 up 使用' }
 if ($Detached -and $Action -ne 'up') { Stop-LoomArgumentError '-Detached 只能配合 up 使用' }
 if ($Web -and $Action -notin @('up','status')) { Stop-LoomArgumentError '-Web 只能配合 up 或 status 使用' }
@@ -37,6 +41,9 @@ try {
         if ($Baseline) { $options += "--baseline=$Baseline" }
     }
     if ($Mode) { $options += $Mode.ToLowerInvariant() }
+    if ($AutoRun) { $options += '--auto-run' }
+    if ($Android) { $options += '--android' }
+    if ($AndroidSlot) { $options += "--android-slot=$AndroidSlot" }
     if ($UI) { $options += '--ui' }
     if ($Detached -or ($Web -and $Action -eq 'up')) { $options += '--detached' }
     if ($Web) { $options += '--web' }

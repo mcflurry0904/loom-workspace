@@ -7,19 +7,18 @@ import signal
 import subprocess as sp
 import sys
 import threading
-import time
 from ctypes import wintypes as wt
 from http.client import HTTPException
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
 import yaml
-from probe import get
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / ".runtime"
 HOST = "127.0.0.1"
 SIMULATOR = "virtual-loom-3d"
+RENDERER = "virtual-renderer"
 # A session started before the rename still uses the original command and stop files.
 LEGACY_SIMULATOR = "virtual-backend"
 PROBE_ERRORS = (HTTPException, OSError, ValueError, KeyError, TypeError, AttributeError)
@@ -93,22 +92,6 @@ def prepare_matrix(base, rack, weaver):
         print(f"{key}  {mode}", flush=True)
 
 
-def wait_backend(child, stopping):
-    port = int(os.environ["LOOM_VIRTUAL_PORT"])
-    deadline = time.monotonic() + 60
-    while not stopping():
-        if child.poll() is not None:
-            raise RuntimeError(f"Backend exited before /health (exit {child.returncode})")
-        try:
-            get(port, "/health")
-            return True
-        except (HTTPException, OSError, ValueError) as exc:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Backend /health failed: {exc}") from exc
-            time.sleep(.2)
-    return False
-
-
 def close_windows(pid):
     user = ct.WinDLL("user32", use_last_error=True)
     enum_proc = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -146,23 +129,26 @@ def wait_exit(proc, timeout):
         print(f"Shutdown timeout for PID {proc.pid}, closing job", flush=True)
 
 
-def shutdown(child, browser):
-    # Let Uvicorn close the stage WebSocket while Chrome can still acknowledge
-    # the handshake. Job close covers timeouts and forced wrapper termination.
-    deadline = time.monotonic() + 12
-    if child.poll() is None:
-        try:
+def shutdown(child, browser, *, simulator=False):
+    if child.poll() is not None:
+        return
+    try:
+        if browser:
+            if not close_windows(child.pid):
+                child.terminate()
+        else:
             child.send_signal(signal.CTRL_BREAK_EVENT)
-        except OSError:
+    except OSError:
+        if child.poll() is None:
             child.terminate()
-        wait_exit(child, 9 if browser else 4)
-    if browser and browser.poll() is None:
-        if close_windows(browser.pid) == 0:
-            try:
-                browser.terminate()
-            except OSError:
-                pass
-        wait_exit(browser, max(0, deadline - time.monotonic()))
+    wait_exit(child, 12 if browser else 9 if simulator else 4)
+
+
+def cloth_environment(*, validate=False):
+    # Provider environment overrides take precedence over YAML. Don't inherit a
+    # different Weaver address or device bindings from a standalone session.
+    keep = () if validate else ("MAGIC_CLOTH_PORT", "MAGIC_CLOTH_URL")
+    return {k: v for k, v in os.environ.items() if not k.startswith("MAGIC_CLOTH_") or k in keep}
 
 
 def run(name):
@@ -180,40 +166,45 @@ def run(name):
 
     spec = json.loads((RUN / "commands.json").read_text("utf8"))[name]
     args = spec["command"]
+    if name == "android-emulator":
+        import android_bridge
+
+        try:
+            return android_bridge.run(os.environ, args, stopping)
+        finally:
+            stop.unlink(missing_ok=True)
     if name == "loom-gateway":
         prefix = Path(args[0]).parents[1]
         os.environ["PATH"] = f"{prefix};{prefix}/Library/bin;{prefix}/Scripts;" + os.environ["PATH"]
-    browser = None
-    child = sp.Popen(args, cwd=RUN, creationflags=sp.CREATE_NEW_PROCESS_GROUP,
-                     stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT)
-    reader = threading.Thread(target=relay, args=(child.stdout,), daemon=True)
-    reader.start()
+    browser = name == RENDERER
+    if browser:
+        if "--matrix" in sys.argv:
+            prepare_matrix(os.environ["LOOM_VIRTUAL_URL"],
+                           yaml.safe_load((RUN / f"{SIMULATOR}.yaml").read_text("utf8")),
+                           yaml.safe_load((RUN / "weaver.yaml").read_text("utf8")))
+        with (RUN / "chromium.log").open("wb") as log:
+            child = sp.Popen(args, cwd=RUN, stdin=sp.DEVNULL, stdout=log, stderr=log,
+                             creationflags=sp.CREATE_NEW_PROCESS_GROUP | sp.CREATE_NO_WINDOW)
+        print(f"Chromium PID {child.pid}, log: {log.name}", flush=True)
+    else:
+        env = cloth_environment() if name == "magic-cloth" else None
+        child = sp.Popen(args, cwd=spec.get("cwd", RUN), env=env, creationflags=sp.CREATE_NEW_PROCESS_GROUP,
+                         stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT)
+        reader = threading.Thread(target=relay, args=(child.stdout,), daemon=True)
+        reader.start()
     try:
-        if name == SIMULATOR:
-            if not wait_backend(child, stopping):
-                return 0
-            if "--matrix" in sys.argv:
-                prepare_matrix(os.environ["LOOM_VIRTUAL_URL"],
-                               yaml.safe_load((RUN / f"{name}.yaml").read_text("utf8")),
-                               yaml.safe_load((RUN / "weaver.yaml").read_text("utf8")))
-            if stopping():
-                return 0
-            with (RUN / "chromium.log").open("wb") as log:
-                browser = sp.Popen(spec["browser"], cwd=RUN, stdin=sp.DEVNULL, stdout=log, stderr=log,
-                                   creationflags=sp.CREATE_NEW_PROCESS_GROUP | sp.CREATE_NO_WINDOW)
-            print(f"Chromium PID {browser.pid}, log: {log.name}", flush=True)
         while not stopping():
             if child.poll() is not None:
+                if browser:
+                    print(f"Chromium exited ({child.returncode}), see .runtime/chromium.log", flush=True)
                 return child.returncode or 1
-            if browser and browser.poll() is not None:
-                print(f"Chromium exited ({browser.returncode}), see .runtime/chromium.log", flush=True)
-                return browser.returncode or 1
             requested.wait(.2)
         return 0
     finally:
         try:
-            shutdown(child, browser)
-            reader.join(timeout=1)
+            shutdown(child, browser, simulator=name == SIMULATOR)
+            if not browser:
+                reader.join(timeout=1)
         finally:
             if child.stdout is not None:
                 try:
