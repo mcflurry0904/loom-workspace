@@ -273,15 +273,45 @@ class WorkspaceTests(unittest.TestCase):
             adb.side_effect = [ready, missing]
             with self.assertRaisesRegex(RuntimeError, "MAGIC_CLOTH_APK_PATH"):
                 android_bridge._prepare_device(env, proc, lambda: False)
-            apk.touch()
+            apk.write_bytes(b"v1")
+            v1_hash = android_bridge._apk_sha256(apk)
+            stamp = {"val": ""}
+            has_pkg = {"val": False}
+            boot_checks = {"n": 0}
+            installs = []
+
+            def fake_adb(_env, *args, **_kw):
+                if args[:2] == ("shell", "getprop"):
+                    boot_checks["n"] += 1
+                    return booting if boot_checks["n"] == 1 else ready
+                if args[:3] == ("shell", "pm", "path"):
+                    return installed if has_pkg["val"] else missing
+                if args[:2] == ("shell", "cat"):
+                    return Mock(returncode=0, stdout=stamp["val"], stderr="")
+                if args[0] == "install":
+                    installs.append(args)
+                    has_pkg["val"] = True
+                    return Mock(returncode=0, stdout="Success", stderr="")
+                if args[0] == "shell" and "printf" in args[1]:
+                    stamp["val"] = args[1].split("'%'s ", 1)[-1].split()[0] if "'%'s " in args[1] else args[1].split()[2]
+                    return Mock(returncode=0, stdout="", stderr="")
+                return Mock(returncode=1, stdout="", stderr="")
+
             adb.reset_mock()
-            adb.side_effect = [booting, ready, missing, Mock(returncode=0), installed, ready, installed]
+            adb.side_effect = fake_adb
             for _ in range(2):
                 android_bridge._prepare_device(env, proc, lambda: False)
-            installs = [c.args[1:] for c in adb.call_args_list if c.args[1] == "install"]
+            self.assertEqual(stamp["val"], v1_hash)
             self.assertEqual(installs, [("install", "-r", str(apk))])
+            # 本地 APK 内容更新后必须自动覆盖安装。
+            apk.write_bytes(b"v2-new-cloths")
+            v2_hash = android_bridge._apk_sha256(apk)
+            android_bridge._prepare_device(env, proc, lambda: False)
+            self.assertEqual(stamp["val"], v2_hash)
+            self.assertEqual(len(installs), 2)
             own.return_value = False
             adb.reset_mock()
+            adb.side_effect = None
             self.assertFalse(android_bridge._booted(env, proc))
             android_bridge._shutdown(env, proc)
             adb.assert_not_called()

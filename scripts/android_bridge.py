@@ -1,5 +1,6 @@
 """Own one Android AVD under the service wrapper's Windows Job."""
 
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import service
 
 NAME = "android-emulator"
 PACKAGE = "com.magiccloth.host"
+APK_STAMP = "/data/local/tmp/magic_cloth_apk.sha256"
 OWNER = service.RUN / f"{NAME}.json"
 
 
@@ -152,6 +154,21 @@ def ready(env):
         return False
 
 
+def _apk_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _installed_sha256(env):
+    result = _adb(env, "shell", "cat", APK_STAMP)
+    if result.returncode == 0:
+        return result.stdout.strip() or None
+    return None
+
+
 def _prepare_device(env, proc, stopping):
     deadline = time.monotonic() + 240
     while proc.is_running() and not stopping():
@@ -166,18 +183,27 @@ def _prepare_device(env, proc, stopping):
         time.sleep(1)
     else:
         return
-    if not installed:
-        apk = Path(env["MAGIC_CLOTH_APK_PATH"])
+    apk = Path(env["MAGIC_CLOTH_APK_PATH"])
+    needs_install = not installed
+    apk_hash = None
+    if apk.is_file():
+        apk_hash = _apk_sha256(apk)
+        if installed and _installed_sha256(env) != apk_hash:
+            needs_install = True
+    if needs_install:
         if not apk.is_file():
             raise RuntimeError(f"模拟器没有魔法布，找不到 {apk}，请检查 MAGIC_CLOTH_APK_PATH")
         if stopping():
             return
         if not _owns_ports(env, proc):
             raise RuntimeError("无法确认安卓端口仍属于本工作区，已取消安装魔法布")
-        print(f"正在安装魔法布  {apk}", flush=True)
+        action = "正在更新魔法布" if installed else "正在安装魔法布"
+        print(f"{action}  {apk}", flush=True)
         result = _adb(env, "install", "-r", str(apk), timeout=120)
         if result.returncode or not _installed(env):
             raise RuntimeError(f"魔法布安装失败  {result.stdout} {result.stderr}")
+        if apk_hash:
+            _adb(env, "shell", f"printf '%s' {apk_hash} > {APK_STAMP}")
     print(f"安卓已就绪  {env['ANDROID_ADB_SERIAL']}  {PACKAGE}", flush=True)
 
 
