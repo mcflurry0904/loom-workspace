@@ -349,6 +349,8 @@ def render(env, mode, serve, run_dir=None):
         weaver.setdefault("scheduler", {})["autostart"] = env["WEAVER_AUTOSTART"] == "1"
         db = target / ("hardware.db" if core else "artifacts/weaver.db")
         weaver.setdefault("storage", {})["path"] = str(db.resolve())
+        if mode == "exam" and "loom-arena" in services:
+            weaver["arena_url"] = env["LOOM_ARENA_URL"]
         llm_base = env.get("WEAVER_LLM_BASE_URL", "").strip()
         llm_model = env.get("WEAVER_LLM_MODEL", "").strip()
         if llm_base and llm_model:

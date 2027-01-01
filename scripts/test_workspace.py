@@ -1276,6 +1276,14 @@ class WorkspaceTests(unittest.TestCase):
         hanging.kill.assert_called_once_with()
         self.assertEqual(hanging.wait.call_args_list, [((1,), {}), ((2,), {})])
 
+    def test_exam_mode_injects_arena_url_and_dev_omits_it(self):
+        self.graph("exam", True)
+        exam_weaver = config.read(self.run_dir / "weaver.yaml")
+        self.assertEqual(exam_weaver.get("arena_url"), "http://127.0.0.1:8791")
+        self.graph("dev", True)
+        dev_weaver = config.read(self.run_dir / "weaver.yaml")
+        self.assertNotIn("arena_url", dev_weaver)
+
     def test_corrupted_session_and_missing_env_handled_cleanly(self):
         self.env_file.unlink()
         with self.assertRaisesRegex(FileNotFoundError, r"loom\.ps1.*\.env\.example"):
