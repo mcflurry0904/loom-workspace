@@ -211,7 +211,7 @@ def run(name):
             if not browser:
                 reader.join(timeout=1)
         finally:
-            if child.stdout is not None:
+            if child.stdout is not None and (browser or not reader.is_alive()):
                 try:
                     child.stdout.close()
                 except OSError:

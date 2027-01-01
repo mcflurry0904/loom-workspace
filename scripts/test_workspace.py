@@ -302,7 +302,7 @@ class WorkspaceTests(unittest.TestCase):
             for _ in range(2):
                 android_bridge._prepare_device(env, proc, lambda: False)
             self.assertEqual(stamp["val"], v1_hash)
-            self.assertEqual(installs, [("install", "-r", str(apk))])
+            self.assertEqual(installs, [("install", "-r", "-d", str(apk))])
             # 本地 APK 内容更新后必须自动覆盖安装。
             apk.write_bytes(b"v2-new-cloths")
             v2_hash = android_bridge._apk_sha256(apk)
@@ -1293,9 +1293,10 @@ class WorkspaceTests(unittest.TestCase):
             patch.object(service.sys, "stdout", Mock()),
             patch.object(service.sys, "stderr", Mock()),
             patch.object(service.sp, "Popen", return_value=proc),
-            patch.object(service.threading, "Thread"),
+            patch.object(service.threading, "Thread") as thread_cls,
             patch.object(service, "shutdown"),
         ):
+            thread_cls.return_value.is_alive.return_value = False
             self.assertEqual(service.run(name), 1)
         proc.stdout.close.assert_called_once_with()
         self.assertFalse(stop.exists())
@@ -1487,6 +1488,238 @@ class WorkspaceTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "已保留"):
                         loom.clean(env)
                     proc.kill.assert_not_called()
+
+    def test_run_skips_stdout_close_when_reader_still_alive(self):
+        name = "loom-gateway"
+        stop = self.run_dir / f"{name}.stop"
+        spec = {name: {"command": [str(loom.EXE[name])]}}
+        (self.run_dir / "commands.json").write_text(json.dumps(spec), "utf8")
+        proc = Mock(returncode=0)
+        proc.poll.return_value = 0
+        with (
+            patch.dict(service.os.environ),
+            patch.object(service, "isolate"),
+            patch.object(service.signal, "signal"),
+            patch.object(service.sys, "stdout", Mock()),
+            patch.object(service.sys, "stderr", Mock()),
+            patch.object(service.sp, "Popen", return_value=proc),
+            patch.object(service.threading, "Thread") as thread_cls,
+            patch.object(service, "shutdown"),
+        ):
+            thread_cls.return_value.is_alive.return_value = True
+            self.assertEqual(service.run(name), 1)
+        proc.stdout.close.assert_not_called()
+        self.assertFalse(stop.exists())
+
+    def test_stop_uses_short_grace_when_compose_port_not_listening(self):
+        env = config.settings()
+        state = {"env": env, "owner": [1, 1], "pc": [2, 2], "names": ["weaver"]}
+        pc = Mock(pid=2)
+        pc.children.return_value = []
+        pc.is_running.return_value = True
+        pc.wait.side_effect = [loom.psutil.TimeoutExpired(2), 0]
+        with (
+            patch.object(loom, "matched", side_effect=[pc, None]),
+            patch.object(loom, "listeners", return_value=set()),
+            patch.object(loom, "request") as request,
+            patch.object(loom, "say"),
+        ):
+            loom.stop(state)
+        request.assert_not_called()
+        self.assertLessEqual(pc.wait.call_args_list[0].args[0], 2.0)
+        pc.kill.assert_called_once_with()
+
+    def test_stop_foreground_ctrl_c_timeout_stops_service_children_before_listeners(self):
+        env = config.settings()
+        my_pid = loom.os.getpid()
+        state = {"env": env, "owner": [my_pid, 1], "pc": [2, 2], "names": ["weaver"]}
+        pc = Mock(pid=2)
+        pc.is_running.return_value = True
+        pc.wait.side_effect = [loom.psutil.TimeoutExpired(2), 0]
+        svc_proc = Mock(pid=99)
+        svc_proc.is_running.side_effect = [True, True, False, False]
+        svc_proc.cmdline.return_value = ["python.exe", "-B", str(Path(loom.__file__).with_name("service.py")), "weaver"]
+        pc.children.return_value = [svc_proc]
+        owner = Mock(pid=my_pid)
+        events = []
+
+        def fake_listeners(_env, keys_arg=None):
+            if keys_arg == ["LOOM_COMPOSE"]:
+                return {(8800, 2)}
+            events.append(("listeners", svc_proc.is_running.call_count))
+            return set()
+
+        with (
+            patch.object(loom, "matched", side_effect=[pc, owner]),
+            patch.object(loom, "listeners", side_effect=fake_listeners),
+            patch.object(loom, "request", side_effect=OSError("stop failed")),
+            patch.object(loom.time, "sleep", side_effect=lambda _: events.append(("sleep", (self.run_dir / "weaver.stop").exists()))),
+            patch.object(loom, "say"),
+        ):
+            loom.stop(state)
+        pc.kill.assert_called_once_with()
+        self.assertEqual(events, [("sleep", True), ("listeners", 3)])
+
+    def test_android_prepare_device_handles_timeouts_and_stamp_errors(self):
+        env = config.settings(android=True)
+        apk = self.root / "app.apk"
+        apk.write_bytes(b"v1")
+        env["MAGIC_CLOTH_APK_PATH"] = str(apk)
+        proc = Mock()
+        proc.is_running.return_value = True
+        with (
+            patch.object(android_bridge, "_owns_ports", return_value=True),
+            patch.object(android_bridge, "_adb") as adb,
+            patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+        ):
+            adb.side_effect = [
+                Mock(returncode=0, stdout="1"),
+                Mock(returncode=0, stdout="package:/data/app/base.apk"),
+                subprocess.TimeoutExpired("adb", 5),
+                Mock(returncode=0, stdout="Success", stderr=""),
+                Mock(returncode=0, stdout="package:/data/app/base.apk"),
+                subprocess.TimeoutExpired("adb", 5),
+            ]
+            android_bridge._prepare_device(env, proc, lambda: False)
+            self.assertEqual(adb.call_args_list[3].args[:4], (env, "install", "-r", "-d"))
+            self.assertIn("超时", out.getvalue())
+
+            adb.reset_mock()
+            adb.side_effect = [
+                Mock(returncode=0, stdout="1"),
+                Mock(returncode=1, stdout="", stderr=""),
+                Mock(returncode=0, stdout="Success", stderr=""),
+                Mock(returncode=0, stdout="package:/data/app/base.apk"),
+                Mock(returncode=1, stdout="", stderr="read-only"),
+            ]
+            android_bridge._prepare_device(env, proc, lambda: False)
+            self.assertIn("read-only", out.getvalue())
+
+            adb.reset_mock()
+            adb.side_effect = [
+                Mock(returncode=0, stdout="1"),
+                Mock(returncode=1, stdout="", stderr=""),
+                Mock(returncode=0, stdout="Success", stderr=""),
+                subprocess.TimeoutExpired("adb", 3),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "魔法布安装失败"):
+                android_bridge._prepare_device(env, proc, lambda: False)
+
+    def test_android_run_kills_process_on_early_stop_when_shutdown_fails(self):
+        env = config.settings(android=True)
+        args = android_bridge.command(env)
+        child = Mock()
+        child.poll.side_effect = [None, None]
+        proc = Mock(pid=55)
+        proc.create_time.return_value = 99.0
+        proc.wait.side_effect = [android_bridge.psutil.TimeoutExpired(3), 0]
+        with (
+            patch.object(android_bridge, "_check_free"),
+            patch.object(android_bridge.sp, "Popen", return_value=child),
+            patch.object(android_bridge.threading, "Thread") as thread_cls,
+            patch.object(android_bridge.psutil, "Process", return_value=proc),
+            patch.object(android_bridge, "_shutdown") as shutdown,
+        ):
+            thread_cls.return_value.is_alive.return_value = False
+            rc = android_bridge.run(env, args, lambda: True)
+        self.assertEqual(rc, 0)
+        shutdown.assert_called_once_with(env, proc)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+        child.stdout.close.assert_called_once_with()
+
+    def test_android_clean_cleans_orphan_qemu_without_owner(self):
+        env = config.settings(android=True)
+        orphan = Mock(pid=77, info={"name": "qemu-system-x86_64-headless.exe"})
+        orphan.cmdline.return_value = ["qemu-system", "-avd", "magic_cloth_api35", "-grpc", "8554"]
+        orphan.is_running.return_value = True
+        other = Mock(pid=88, info={"name": "qemu-system-x86_64.exe"})
+        other.cmdline.return_value = ["qemu-system", "-avd", "other_avd", "-grpc", "8554"]
+        with (
+            patch.object(android_bridge, "_owner", return_value=None),
+            patch.object(android_bridge.psutil, "process_iter", return_value=[orphan, other]),
+            patch.object(sys, "stdout", new_callable=io.StringIO),
+        ):
+            android_bridge.clean(env)
+        orphan.kill.assert_called_once_with()
+        orphan.wait.assert_called_once_with(5)
+        other.kill.assert_not_called()
+
+    def test_llm_api_key_env_and_runtime_json_secret_protection(self):
+        base = self.env_file.read_text("utf8")
+        for bad_line in (
+            "WEAVER_LLM_API_KEY=sk-secret-123",
+            "VOLCENGINE_API_KEY=ark-secret-456",
+            "CUSTOM_SECRET=xyz",
+            "HF_TOKEN_FOR_CODEX=hf_123",
+            "WEAVER_LLM_API_KEY_ENV=sk-not-an-env-name",
+        ):
+            with self.subTest(bad_line=bad_line), self.assertRaises(ValueError):
+                self.env_file.write_text(base + "\n" + bad_line + "\n", "utf8")
+                config.settings()
+
+        self.env_file.write_text(base + "\nUNRELATED_NOTE=hello\n", "utf8")
+        env = config.settings()
+        with (
+            patch.dict(config.os.environ, {"WEAVER_LLM_BASE_URL": "https://x.invalid/v1", "WEAVER_LLM_MODEL": "m",
+                                           "WEAVER_LLM_API_KEY_ENV": "sk-bad"}),
+            self.assertRaisesRegex(ValueError, "WEAVER_LLM_API_KEY_ENV"),
+        ):
+            config.render(env, "dev", True)
+
+        with (
+            patch.object(loom, "has_serve", return_value=True),
+            patch.object(loom, "listeners", return_value=set()),
+            patch.object(loom, "validate_service"),
+            patch.object(loom, "say"),
+        ):
+            loom.prepare(env, "dev", False, False)
+        launch, _ = json.loads((self.run_dir / "launch.json").read_text("utf8"))
+        self.assertNotIn("UNRELATED_NOTE", launch)
+        state = {"env": launch, "owner": [1, 1], "pc": [2, 2], "names": ["weaver"]}
+        loom.STATE.write_text(json.dumps(state), "utf8")
+        loom.clear_session(state)
+        self.assertFalse(loom.STATE.exists())
+        self.assertFalse((self.run_dir / "launch.json").exists())
+
+    def test_no_proxy_merges_existing_and_chromium_disables_proxy(self):
+        self.assertEqual(loom.merge_no_proxy("10.0.0.1, localhost"), "10.0.0.1,localhost,127.0.0.1,::1")
+        with (
+            patch.dict(loom.os.environ, {"NO_PROXY": "corp.local,127.0.0.1"}, clear=False),
+            patch.object(loom, "doctor"),
+        ):
+            loom.main(["doctor", "infra"])
+            self.assertEqual(loom.os.environ["NO_PROXY"], "corp.local,127.0.0.1,localhost,::1")
+        self.graph("infra", False)
+        browser = json.loads((self.run_dir / "commands.json").read_text("utf8"))[config.RENDERER]["command"]
+        self.assertIn("--no-proxy-server", browser)
+
+    def test_virtual_camera_fps_falls_back_to_process_env(self):
+        with patch.dict(config.os.environ, {"LOOM_VIRTUAL_CAMERA_FPS": "12"}, clear=False):
+            env = config.settings()
+            self.assertEqual(env["LOOM_VIRTUAL_CAMERA_FPS"], "12")
+            config.render(env, "dev", True)
+        rack = config.read(self.run_dir / "virtual-loom-3d.yaml")
+        self.assertEqual(rack["cameras"]["sentry"]["fps"], 12)
+        self.assertEqual(rack["cameras"]["hand"]["fps"], 12)
+        with (
+            patch.dict(config.os.environ, {"LOOM_VIRTUAL_CAMERA_FPS": "999"}, clear=False),
+            self.assertRaisesRegex(ValueError, "LOOM_VIRTUAL_CAMERA_FPS"),
+        ):
+            config.settings()
+
+    def test_arena_config_injects_weaver_url_only_when_weaver_active(self):
+        env = config.settings()
+        for mode, serve, expected in (
+            ("dev", True, env["WEAVER_API_URL"]),
+            ("exam", True, env["WEAVER_API_URL"]),
+            ("arena", False, None),
+            ("arena", True, None),
+        ):
+            with self.subTest(mode=mode, serve=serve):
+                self.graph(mode, serve)
+                arena = config.read(self.run_dir / "loom-arena.yaml")
+                self.assertEqual(arena.get("weaver_url"), expected)
 
 
 class ProbeTests(unittest.TestCase):

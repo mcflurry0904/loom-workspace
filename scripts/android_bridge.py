@@ -163,7 +163,10 @@ def _apk_sha256(path):
 
 
 def _installed_sha256(env):
-    result = _adb(env, "shell", "cat", APK_STAMP)
+    try:
+        result = _adb(env, "shell", "cat", APK_STAMP, timeout=5)
+    except sp.TimeoutExpired:
+        return None
     if result.returncode == 0:
         return result.stdout.strip() or None
     return None
@@ -199,11 +202,21 @@ def _prepare_device(env, proc, stopping):
             raise RuntimeError("无法确认安卓端口仍属于本工作区，已取消安装魔法布")
         action = "正在更新魔法布" if installed else "正在安装魔法布"
         print(f"{action}  {apk}", flush=True)
-        result = _adb(env, "install", "-r", str(apk), timeout=120)
-        if result.returncode or not _installed(env):
+        result = _adb(env, "install", "-r", "-d", str(apk), timeout=120)
+        try:
+            installed_ok = bool(_installed(env))
+        except sp.TimeoutExpired:
+            installed_ok = False
+        if result.returncode or not installed_ok:
             raise RuntimeError(f"魔法布安装失败  {result.stdout} {result.stderr}")
         if apk_hash:
-            _adb(env, "shell", f"printf '%s' {apk_hash} > {APK_STAMP}")
+            try:
+                stamp = _adb(env, "shell", f"printf '%s' {apk_hash} > {APK_STAMP}", timeout=5)
+                if stamp.returncode:
+                    detail = (stamp.stdout + stamp.stderr).strip()
+                    print(f"警告: 写入魔法布校验标记失败 ({stamp.returncode}) {detail}", flush=True)
+            except sp.TimeoutExpired:
+                print("警告: 写入魔法布校验标记超时", flush=True)
     print(f"安卓已就绪  {env['ANDROID_ADB_SERIAL']}  {PACKAGE}", flush=True)
 
 
@@ -238,13 +251,63 @@ def run(env, args, stopping):
     finally:
         if child.poll() is None:
             _shutdown(env, proc)
+        if child.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(3)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+            except psutil.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(3)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+                    pass
         reader.join(timeout=.5)
+        if child.stdout is not None and not reader.is_alive():
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
         OWNER.unlink(missing_ok=True)
+
+
+def _has_flag(args, flag, value):
+    for idx, arg in enumerate(args):
+        if arg == flag and idx + 1 < len(args) and args[idx + 1] == value:
+            return True
+        if arg == f"{flag}={value}":
+            return True
+    return False
+
+
+def _clean_orphan_qemu(env):
+    avd = env["ANDROID_AVD_NAME"]
+    grpc_port = str(env["ANDROID_GRPC_PORT"])
+    console_port = str(validate(env))
+    for proc in psutil.process_iter(["name"]):
+        if not (proc.info["name"] or "").lower().startswith("qemu-system"):
+            continue
+        try:
+            args = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        avd_match = f"@{avd}" in args or _has_flag(args, "-avd", avd)
+        port_match = _has_flag(args, "-grpc", grpc_port) or _has_flag(args, "-port", console_port)
+        if avd_match and port_match:
+            print(f"清理孤儿 QEMU PID {proc.pid}", flush=True)
+            try:
+                if proc.is_running():
+                    proc.kill()
+                    proc.wait(5)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+                pass
 
 
 def clean(env):
     proc = _owner(env)
     if proc is None:
+        _clean_orphan_qemu(env)
         return
     print(f"清理 {NAME} PID {proc.pid}", flush=True)
     children = proc.children(recursive=True)

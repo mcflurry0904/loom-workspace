@@ -31,6 +31,7 @@ from config import (
     has_serve,
     read,
     render,
+    runtime_env,
     settings,
 )
 from probe import CAMERAS, android_screen, snapshot
@@ -404,14 +405,17 @@ def probe(state, options):
 
 
 def clear_session_once(state):
+    launch = RUN / "launch.json"
     try:
         saved = json.loads(STATE.read_text("utf8"))
         if saved["owner"] == state["owner"] and saved["pc"] == state["pc"]:
             STATE.unlink(missing_ok=True)
+            launch.unlink(missing_ok=True)
     except FileNotFoundError:
-        pass
+        launch.unlink(missing_ok=True)
     except (json.JSONDecodeError, KeyError, TypeError):
         STATE.unlink(missing_ok=True)
+        launch.unlink(missing_ok=True)
 
 
 def clear_session(state):
@@ -428,11 +432,50 @@ def clear_session(state):
     say("无法删除 .runtime/session.json，文件可能仍被占用，已保留", 33)
 
 
+def _stop_foreground_services(children, timeout=10):
+    service_script = norm_path(Path(__file__).resolve().with_name("service.py"))
+    services = []
+    stop_files = []
+    for proc in children:
+        try:
+            if not proc.is_running():
+                continue
+            args = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        for idx, arg in enumerate(args):
+            if norm_path(arg) == service_script and idx + 1 < len(args):
+                svc = service_name(args[idx + 1])
+                if svc in KEYS:
+                    stop_file = RUN / f"{svc}.stop"
+                    stop_file.touch()
+                    stop_files.append(stop_file)
+                    services.append(proc)
+                break
+    if not services:
+        return
+    deadline = time.monotonic() + timeout
+    while alive := [proc for proc in services if proc.is_running()]:
+        if time.monotonic() >= deadline:
+            for proc in alive:
+                try:
+                    if proc.is_running():
+                        proc.kill()
+                        proc.wait(3)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+                    pass
+            for stop_file in stop_files:
+                stop_file.unlink(missing_ok=True)
+            break
+        time.sleep(.2)
+
+
 def stop(state):
     env = state["env"]
     pc = matched(state["pc"], str(RUN / "stack.yaml"))
     owner = matched(state["owner"], str(Path(__file__).resolve()))
     children = []
+    pc_killed = False
     if pc:
         # Chrome GPU helpers and QEMU can outlive their listening sockets on Windows.
         # Remember process identities before shutdown, never match by name alone.
@@ -442,24 +485,29 @@ def stop(state):
             pass
         # Allow the renderer and optional emulator to close after the apps and gateway.
         timeout = 52 + (20 if android_bridge.NAME in state["names"] else 0)
-        deadline = time.monotonic() + timeout + 6
         if (int(env["LOOM_COMPOSE_PORT"]), pc.pid) in listeners(env, ["LOOM_COMPOSE"]):
+            deadline = time.monotonic() + timeout + 6
             try:
                 request(env["LOOM_COMPOSE_URL"] + "/project/stop", "POST", timeout=timeout)
             except PROBE_ERRORS as exc:
                 say(f"停止请求失败，等待编排进程退出。{exc}", 33)
+        else:
+            deadline = time.monotonic() + 2
         try:
             pc.wait(max(0, deadline - time.monotonic()))
         except psutil.TimeoutExpired:
             if pc.is_running():
                 pc.kill()
                 pc.wait(5)
+                pc_killed = True
     if owner and owner.pid != os.getpid():
         try:
             owner.wait(5)
         except psutil.TimeoutExpired:
             owner.kill()
             owner.wait(5)
+    if pc_killed and owner and owner.pid == os.getpid():
+        _stop_foreground_services(children)
     deadline = time.monotonic() + 6
     while busy := listeners(env, keys(state["names"])):
         if time.monotonic() > deadline:
@@ -554,7 +602,7 @@ def start_compose(background):
     if background:
         args.append("-t=false")
     child = sp.Popen(args)
-    state = {"env": env, "names": names, "pc": identity(psutil.Process(child.pid)),
+    state = {"env": runtime_env(env), "names": names, "pc": identity(psutil.Process(child.pid)),
              "owner": identity(psutil.Process())}
     temp = STATE.with_suffix(".tmp")
     temp.write_text(json.dumps(state), "utf8")
@@ -612,7 +660,7 @@ def prepare(env, mode, ui, web):
     if android_bridge.NAME in names:
         android_bridge.start_adb(env)
     say(f"{mode}  {' + '.join(names)}", 36)
-    (RUN / "launch.json").write_text(json.dumps([env, names]), "utf8")
+    (RUN / "launch.json").write_text(json.dumps([runtime_env(env), names]), "utf8")
     return names
 
 
@@ -756,13 +804,23 @@ def parse_args(argv=None):
     return args
 
 
+def merge_no_proxy(existing=""):
+    items = [item.strip() for item in existing.split(",") if item.strip()]
+    seen = {item.lower() for item in items}
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in seen:
+            items.append(host)
+            seen.add(host)
+    return ",".join(items)
+
+
 def main(argv=None):
     args = parse_args(argv)
     RUN.mkdir(exist_ok=True)
     os.environ.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
                       RUNEWIDTH_EASTASIAN="0",
                       PROC_COMP_CONFIG=str(RUN), PC_LOG_FILE=str(RUN / "pc.log"), TMP=str(RUN), TEMP=str(RUN),
-                      NO_PROXY="127.0.0.1,localhost")
+                      NO_PROXY=merge_no_proxy(os.environ.get("NO_PROXY", "")))
     if args.action == "_host":
         supervise(*start_compose(True))
     elif args.action in ("doctor", "up"):

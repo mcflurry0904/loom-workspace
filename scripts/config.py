@@ -37,6 +37,17 @@ KEYS = {
     "loom-arena": "LOOM_ARENA",
 }
 WORKSPACE = ("dev", "exam")
+ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SECRET_KEY_RE = re.compile(r"(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)(?:$|_)", re.IGNORECASE)
+RUNTIME_PREFIXES = ("LOOM_", "WEAVER_", "MAGIC_CLOTH_", "ANDROID_")
+
+
+def runtime_env(env):
+    return {
+        k: v for k, v in env.items()
+        if k.startswith(RUNTIME_PREFIXES)
+        and (k == "WEAVER_LLM_API_KEY_ENV" or not SECRET_KEY_RE.search(k))
+    }
 
 
 def find_chrome():
@@ -93,7 +104,17 @@ def settings(*, android=False, android_slot=None, auto_run=False):
         key = key.strip()
         if not sep or not key:
             raise ValueError(f".env 第 {number} 行请写成 变量名=值，当前是 {line!r}")
-        env[key] = value.strip().strip("\"'")
+        val = value.strip().strip("\"'")
+        if key == "WEAVER_LLM_API_KEY_ENV":
+            if val and val.lower() != "none" and not ENV_NAME_RE.fullmatch(val):
+                raise ValueError(
+                    f".env 第 {number} 行 WEAVER_LLM_API_KEY_ENV 应填写环境变量名（如 WEAVER_LLM_API_KEY），不能填写密钥本身"
+                )
+        elif SECRET_KEY_RE.search(key) and val:
+            raise ValueError(
+                f".env 第 {number} 行 {key} 疑似包含明文密钥，请改由进程环境变量注入，不要写入 .env"
+            )
+        env[key] = val
         lines[key] = number
     # Older .env files predate Arena and Magic Cloth.
     env.setdefault("LOOM_ARENA_PORT", "8791")
@@ -158,7 +179,7 @@ def settings(*, android=False, android_slot=None, auto_run=False):
                 raise ValueError(f"ANDROID_ADB_SERIAL 与 {ports[port]} 端口重复 {port}")
     if env.setdefault("LOOM_VIRTUAL_BROWSER", "headless") not in ("headless", "headed"):
         raise ValueError("LOOM_VIRTUAL_BROWSER = headless / headed")
-    if (fps_raw := env.get("LOOM_VIRTUAL_CAMERA_FPS", "").strip()):
+    if (fps_raw := (env.get("LOOM_VIRTUAL_CAMERA_FPS") or os.environ.get("LOOM_VIRTUAL_CAMERA_FPS") or "").strip()):
         try:
             fps_val = int(fps_raw)
             if not 1 <= fps_val <= 60:
@@ -210,10 +231,10 @@ def cloth_config(env, slots):
     return cfg
 
 
-def arena_config(env, rack, target):
+def arena_config(env, rack, target, *, include_weaver=False):
     # Arena resolves relative data paths against base_config, in the sibling repo.
     data = (target / "arena").resolve()
-    return {
+    cfg = {
         "base_config": str(ARENA / "config/arena.yaml"),
         "arena": {"host": env["LOOM_ARENA_HOST"], "port": int(env["LOOM_ARENA_PORT"]),
                   "db_path": str(data / "loom_arena.sqlite3"), "artifacts_dir": str(data / "artifacts")},
@@ -228,6 +249,9 @@ def arena_config(env, rack, target):
             "actions_per_slot": 24,
         },
     }
+    if include_weaver:
+        cfg["weaver_url"] = env["WEAVER_API_URL"]
+    return cfg
 
 
 def render(env, mode, serve, run_dir=None):
@@ -266,11 +290,13 @@ def render(env, mode, serve, run_dir=None):
             args = [str(EXE[name]), "serve", "--config", str(path)]
         commands[name] = {"command": args}
 
+    arena_rack = None
     if core:
         del services[SIMULATOR], services[RENDERER], services["loom-gateway"]["depends_on"]
     else:
         rack_src = SIM / "config" / ("presets/matrix_8.yaml" if mode in (*WORKSPACE, "arena") else "virtual_rack.yaml")
         rack = read(rack_src)
+        arena_rack = rack
         slots = rack["slots"]
         if android:
             selected = env["ANDROID_BRIDGE_SLOT"]
@@ -311,15 +337,13 @@ def render(env, mode, serve, run_dir=None):
         size = "480,320" if matrix else "800,600"
         flags = ["--headless=new", f"--window-size={size}"] if headless else []
         commands[RENDERER] = {"command": [
-            str(CHROME), *flags, "--no-first-run", "--no-default-browser-check",
+            str(CHROME), *flags, "--no-first-run", "--no-default-browser-check", "--no-proxy-server",
             "--disable-background-mode", "--disable-background-networking",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
             "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
             f"--user-data-dir={target / 'chrome-profile'}",
             env["LOOM_VIRTUAL_URL"] + "/"]}
-        if "loom-arena" in services:
-            add("loom-arena", arena_config(env, rack, target))
 
     preset = GW / "config/presets" / ("hardware.yaml" if core else "virtual.yaml")
     gateway = read(preset)
@@ -376,7 +400,14 @@ def render(env, mode, serve, run_dir=None):
         if llm_base and llm_model:
             llm_protocol = llm_env("WEAVER_LLM_PROTOCOL", "openai_compatible")
             key_env_raw = llm_env("WEAVER_LLM_API_KEY_ENV", "WEAVER_LLM_API_KEY")
-            api_key_env = key_env_raw if key_env_raw and key_env_raw.lower() != "none" else None
+            if key_env_raw and key_env_raw.lower() != "none":
+                if not ENV_NAME_RE.fullmatch(key_env_raw):
+                    raise ValueError(
+                        "WEAVER_LLM_API_KEY_ENV 应填写环境变量名（如 WEAVER_LLM_API_KEY），不能填写密钥本身"
+                    )
+                api_key_env = key_env_raw
+            else:
+                api_key_env = None
             vision_flag = llm_env("WEAVER_LLM_VISION", "0").lower() in ("1", "true")
             tools_flag = llm_env("WEAVER_LLM_TOOLS", "1").lower() in ("1", "true")
             # 仅写入非敏感的端点与环境变量名引用，绝不把原始密钥落盘。
@@ -408,6 +439,8 @@ def render(env, mode, serve, run_dir=None):
         add("weaver", weaver)
     else:
         del services["weaver"]
+    if "loom-arena" in services:
+        add("loom-arena", arena_config(env, arena_rack, target, include_weaver="weaver" in services))
     if "weaver" in services and env["MAGIC_CLOTH_ENABLED"] == "1":
         add("magic-cloth", cloth_config(env, slots))
         # service.catalog locates catalog.yaml and app/src/cloths from its own __file__.
